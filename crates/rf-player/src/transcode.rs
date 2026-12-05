@@ -17,7 +17,8 @@ pub fn sound(source: &Path, format: AudioFormat, options: &AudioOptions) -> anyh
     let media = crate::open(source)?;
     let info = media.info();
     let stream = info.audio_streams.first().context("the file has no sound")?;
-    let (rate, channels) = (stream.sample_rate, stream.channels as usize);
+    // (a rate the format does not have is asked of the engine, which resamples: 96 kHz to 48 for MP3)
+    let (rate, channels) = (format.rate_for(stream.sample_rate), stream.channels as usize);
     // a source of more than 16 bits keeps them in WAV and FLAC (24); a compressed one has no such number and gets 16
     let options = AudioOptions { bits: if stream.bits_per_sample.is_some_and(|b| b > 16) { 24 } else { options.bits }, ..*options };
     let total = (info.duration.seconds() * f64::from(rate)).round() as i64;

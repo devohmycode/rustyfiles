@@ -1238,7 +1238,7 @@ fn sound_targets(items: &[PathBuf]) -> Vec<rf_convert::AudioFormat> {
 }
 
 /// The "Dönüştür" submenu of sound files: one row a target format. A click converts every selected file, next to its original,
-/// with the usual settings (AAC at 256 kbit/s for two channels; WAV and FLAC keep a 24-bit source's depth).
+/// with the usual settings (MP3 and AAC at 256 kbit/s for two channels; WAV and FLAC keep a 24-bit source's depth).
 fn sound_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) -> Vec<Item> {
     targets
         .iter()

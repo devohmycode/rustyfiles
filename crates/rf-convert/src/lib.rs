@@ -16,6 +16,8 @@
 //! Step 2 is sound files: see [`audio`].
 
 pub mod audio;
+mod mp3;
+mod mp3_tables;
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};

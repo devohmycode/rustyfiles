@@ -100,3 +100,93 @@ fn a_batch_reports_every_file_and_a_broken_one_does_not_stop_the_rest() {
     assert!(!dir.join("tone.m4a").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The delay of `got` behind `want` (up to `max` samples) that matches them best, and the signal-to-noise ratio there, in dB.
+fn aligned_snr(want: &[i16], got: &[i16], max: usize, from: usize, len: usize) -> (usize, f64) {
+    let mut best = (0, f64::MAX);
+    for delay in 0..max {
+        let err: f64 = (from..from + len).map(|i| (f64::from(got[i + delay]) - f64::from(want[i])).powi(2)).sum();
+        if err < best.1 {
+            best = (delay, err);
+        }
+    }
+    let signal: f64 = (from..from + len).map(|i| f64::from(want[i]).powi(2)).sum();
+    (best.0, 10.0 * (signal / best.1.max(1e-9)).log10())
+}
+
+#[test]
+fn a_wav_becomes_an_mp3_that_sounds_the_same() {
+    let dir = folder("mp3");
+    let wav = dir.join("tone.wav");
+    let ints = tone_wav(&wav, 44_100);
+    let mp3 = sound(&wav, AudioFormat::Mp3, &AudioOptions::default()).unwrap();
+    assert_eq!(mp3, dir.join("tone.mp3"));
+    // 256 kbit/s for a second, and the frames that carry the end
+    let size = std::fs::metadata(&mp3).unwrap().len();
+    assert!((32_000..40_000).contains(&size), "{size} bytes");
+    let (rate, back) = decoded(&mp3);
+    assert_eq!((rate, back.len()), (44_100, 2));
+    // the encoder's delay and the frame it ends on: a little longer, never shorter
+    assert!(back[0].len() >= ints[0].len() && back[0].len() <= ints[0].len() + 3 * 1152, "{} samples", back[0].len());
+    for c in 0..2 {
+        // (looked for from 900 samples on: a tone repeats itself, the 660 Hz one every 735 samples, and would match there too)
+        let (delay, snr) = aligned_snr(&ints[c], &back[c][900..], 400, 10_000, 4000);
+        assert!((100..300).contains(&delay), "channel {c}: delay {}", delay + 900);
+        assert!(snr > 40.0, "channel {c}: {snr:.1} dB");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Half a second of silence, then a tenth of a second of loud noise, then silence: a 16-bit stereo WAV file at `path`, one
+/// second long at 44.1 kHz. Gives the samples of the left channel.
+fn burst_wav(path: &Path, at: usize) -> Vec<i16> {
+    let mut seed = 0x2545_f491u32;
+    let ints: Vec<i16> = (0..44_100)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if (at..at + 4410).contains(&i) { ((seed >> 16) as i16) / 2 } else { 0 }
+        })
+        .collect();
+    let floats: Vec<f32> = ints.iter().map(|s| f32::from(*s) / 32768.0).collect();
+    let mut w = AudioWriter::new(AudioFormat::Wav, AudioShape { rate: 44_100, channels: 2 }, &AudioOptions::default()).unwrap();
+    w.push(&[&floats, &floats]).unwrap();
+    std::fs::write(path, w.finish().unwrap()).unwrap();
+    ints
+}
+
+#[test]
+fn an_attack_is_not_heard_ahead_of_itself() {
+    // A sharp attack after silence (castanets, a drum): a long block spreads the noise of the attack over the 26 ms of the block,
+    // ahead of the attack, where the silence hides nothing (pre-echo). Short blocks keep it to a few milliseconds.
+    let dir = folder("pre-echo");
+    let wav = dir.join("burst.wav");
+    let at = 22_050;
+    let ints = burst_wav(&wav, at);
+    let mp3 = sound(&wav, AudioFormat::Mp3, &AudioOptions { bitrate_kbps: 128, ..AudioOptions::default() }).unwrap();
+    let (_, back) = decoded(&mp3);
+    // (every MP3 decodes 1057 samples late: one granule of the MDCT and the two filterbanks)
+    let late = 1057;
+    let power = |s: &[i16], from: usize, to: usize| s[from..to].iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / (to - from) as f64;
+    let burst = power(&ints, at, at + 4410);
+    // what is heard over the 16 ms that end 7 ms before the attack (nearer, the synthesis filterbank spreads any noise of the
+    // attack's subbands over 6 ms ahead of it, in every MP3; and the ear does not hear it, an attack masks a little of what comes
+    // just before). Long blocks only, this is 34 dB under the attack; with short blocks, 63 dB.
+    let ahead = power(&back[0], at + late - 1000, at + late - 300);
+    let db = 10.0 * (ahead.max(1e-9) / burst).log10();
+    assert!(db < -50.0, "the noise ahead of the attack is {db:.1} dB under it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rate_mp3_does_not_have_is_resampled_to_one_it_has() {
+    let dir = folder("mp3-96k");
+    let wav = dir.join("tone.wav");
+    tone_wav(&wav, 96_000);
+    let mp3 = sound(&wav, AudioFormat::Mp3, &AudioOptions::default()).unwrap();
+    let m = open(&mp3).unwrap();
+    assert_eq!(m.info().audio_streams[0].sample_rate, 48_000);
+    assert!((m.duration() - 1.0).abs() < 0.1, "{} s", m.duration());
+    let _ = std::fs::remove_dir_all(&dir);
+}

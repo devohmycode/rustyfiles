@@ -2,13 +2,15 @@
 //! every sound file DirectLook plays): the sound arrives here as 32-bit float samples, one slice a channel, between -1 and 1. This
 //! is the writing.
 //!
-//! Every target is code of ours in pure Rust: WAV here, FLAC and AAC by FilmCraft's encoders (the same family as the decoders
-//! rustyfiles plays with), and the AAC in an MPEG-4 file (`.m4a`) by FilmCraft's MP4 writer. There is no MP3, Opus or Vorbis
-//! target: no pure Rust encoder for them exists that could be trusted with music.
+//! Every target is code of ours in pure Rust: WAV here, MP3 by our own encoder (`mp3.rs`), FLAC and AAC by FilmCraft's encoders
+//! (the same family as the decoders rustyfiles plays with), and the AAC in an MPEG-4 file (`.m4a`) by FilmCraft's MP4 writer.
+//! There is no Opus or Vorbis target yet.
 //!
 //! What it does not do yet, on purpose:
 //! * tags (title, artist, cover) are not carried over;
-//! * M4A takes mono, stereo and 5.1 only (the channel layouts AAC names the same way as WAV does);
+//! * M4A takes mono, stereo and 5.1 only (the channel layouts AAC names the same way as WAV does), MP3 mono and stereo;
+//! * MP3 and M4A take the rates their formats have: another one is asked of the platform at [`AudioFormat::rate_for`];
+//! * an MP3 starts with the encoder's delay (about 25 ms of silence): no gapless tag is written;
 //! * the result is made in memory, then written: a sound file of hours wants several hundred MB of it.
 
 use std::io::Cursor;
@@ -18,6 +20,7 @@ use anyhow::{Context, bail, ensure};
 /// A sound format the converter writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AudioFormat {
+    Mp3,
     /// AAC in an MPEG-4 audio file: what phones and music apps play everywhere.
     M4a,
     Flac,
@@ -26,11 +29,12 @@ pub enum AudioFormat {
 
 impl AudioFormat {
     /// Every target, in the order the interface shows them: the one asked for most first.
-    pub const ALL: [AudioFormat; 3] = [Self::M4a, Self::Flac, Self::Wav];
+    pub const ALL: [AudioFormat; 4] = [Self::Mp3, Self::M4a, Self::Flac, Self::Wav];
 
     /// The extension a file of this format gets, without the dot.
     pub fn ext(self) -> &'static str {
         match self {
+            Self::Mp3 => "mp3",
             Self::M4a => "m4a",
             Self::Flac => "flac",
             Self::Wav => "wav",
@@ -40,6 +44,7 @@ impl AudioFormat {
     /// The name in the interface (a format's name is the same in every language).
     pub fn label(self) -> &'static str {
         match self {
+            Self::Mp3 => "MP3",
             Self::M4a => "M4A (AAC)",
             Self::Flac => "FLAC",
             Self::Wav => "WAV",
@@ -50,6 +55,7 @@ impl AudioFormat {
     /// Lossless counts as M4A: a file's name is all the menu reads.)
     pub fn of_ext(ext: &str) -> Option<Self> {
         Some(match ext {
+            "mp3" => Self::Mp3,
             "m4a" => Self::M4a,
             "flac" => Self::Flac,
             "wav" | "wave" => Self::Wav,
@@ -57,15 +63,28 @@ impl AudioFormat {
         })
     }
 
-    /// Whether the format throws sound away to be small ([`AudioOptions::bitrate_kbps`] matters for this one only).
+    /// Whether the format throws sound away to be small ([`AudioOptions::bitrate_kbps`] matters for these only).
     pub fn lossy(self) -> bool {
-        matches!(self, Self::M4a)
+        matches!(self, Self::Mp3 | Self::M4a)
+    }
+
+    /// The sample rate to write a sound of `rate` at: its own, or for a format that does not have it, the nearest one it has of
+    /// the same family (44.1 kHz for 22.05 or 88.2, 48 kHz for 96). The platform resamples to it.
+    pub fn rate_for(self, rate: u32) -> u32 {
+        let family = if rate.is_multiple_of(11_025) { 44_100 } else { 48_000 };
+        match self {
+            Self::Mp3 if crate::mp3::RATES.contains(&rate) => rate,
+            Self::Mp3 => family,
+            Self::M4a if filmcraft_aac::sample_rate_index(rate).is_some() => rate,
+            Self::M4a => family,
+            Self::Flac | Self::Wav => rate,
+        }
     }
 }
 
 /// The extensions (lower case, no dot) of sound files the converter takes, beside the targets' own: what the player's engine
 /// decodes (FilmCraft's `AUDIO_EXTENSIONS`, less `bwf`, a WAV under another name that is taken too).
-const OTHER_SOUNDS: &[&str] = &["mp3", "mp2", "aac", "ogg", "opus", "aif", "aiff", "bwf"];
+const OTHER_SOUNDS: &[&str] = &["mp2", "aac", "ogg", "opus", "aif", "aiff", "bwf"];
 
 /// Whether a file with this extension (lower case, no dot) is a sound file the converter takes.
 pub fn is_audio(ext: &str) -> bool {
@@ -94,7 +113,8 @@ pub fn audio_targets<'a>(exts: impl IntoIterator<Item = &'a str>) -> Vec<AudioFo
 /// How a sound is written.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioOptions {
-    /// The AAC bit rate for two channels, in kbit/s (one channel gets half, 5.1 three times as much). 256 is what music stores sell.
+    /// The MP3 and AAC bit rate for two channels, in kbit/s (one channel gets half, 5.1 three times as much). 256 is what music
+    /// stores sell.
     pub bitrate_kbps: u32,
     /// The sample size of WAV and FLAC: 16, or 24 for a source that has more than 16 bits (the platform says).
     pub bits: u8,
@@ -124,6 +144,7 @@ enum Inner {
     /// The samples, already as the file's integers.
     Wav { bits: u8, data: Vec<u8> },
     Flac { enc: Box<filmcraft_flac::Encoder>, bits: u8, out: Vec<u8> },
+    Mp3 { enc: Box<crate::mp3::Mp3Encoder>, out: Vec<u8> },
     M4a { enc: Box<filmcraft_aac::Encoder>, units: Vec<Vec<u8>> },
 }
 
@@ -150,6 +171,7 @@ impl AudioWriter {
                 let out = enc.header();
                 Inner::Flac { enc: Box::new(enc), bits, out }
             }
+            AudioFormat::Mp3 => Inner::Mp3 { enc: Box::new(crate::mp3::Mp3Encoder::new(shape.rate, shape.channels, options.bitrate_kbps)?), out: Vec::new() },
             AudioFormat::M4a => {
                 if !matches!(shape.channels, 1 | 2 | 6) {
                     bail!("M4A takes mono, stereo or 5.1 sound, not {} channels: FLAC or WAV keeps them", shape.channels);
@@ -189,6 +211,7 @@ impl AudioWriter {
                 let refs: Vec<&[i32]> = ints.iter().map(Vec::as_slice).collect();
                 out.extend(enc.encode(&refs).map_err(|e| anyhow::anyhow!("FLAC: {e}"))?);
             }
+            Inner::Mp3 { enc, out } => out.extend(enc.encode(planar)),
             Inner::M4a { enc, units } => {
                 let ordered: Vec<&[f32]> = if planar.len() == 6 { AAC_51.iter().map(|&c| planar[c]).collect() } else { planar.to_vec() };
                 units.extend(enc.encode(&ordered));
@@ -208,6 +231,12 @@ impl AudioWriter {
                 let at = filmcraft_flac::STREAMINFO_OFFSET as usize;
                 file.get_mut(at..at + 34).context("the FLAC header is shorter than its STREAMINFO")?.copy_from_slice(&enc.streaminfo());
                 Ok(file)
+            }
+            Inner::Mp3 { mut enc, mut out } => {
+                out.extend(enc.finish());
+                // (the number of frames and of bytes are only known now: they go into the Info frame the stream begins with)
+                enc.info(&mut out);
+                Ok(out)
             }
             Inner::M4a { mut enc, mut units } => {
                 units.extend(enc.flush());
@@ -301,7 +330,14 @@ mod tests {
     fn a_selection_gets_sound_targets_only_when_every_file_is_a_sound() {
         assert!(audio_targets([]).is_empty());
         assert!(audio_targets(["mp3", "png"]).is_empty(), "one file that is no sound: no entry");
-        assert_eq!(audio_targets(["mp3", "ogg", "opus"]), AudioFormat::ALL);
+        assert_eq!(AudioFormat::Mp3.rate_for(96_000), 48_000);
+        assert_eq!(AudioFormat::Mp3.rate_for(22_050), 44_100);
+        assert_eq!(AudioFormat::Mp3.rate_for(32_000), 32_000);
+        assert_eq!(AudioFormat::M4a.rate_for(192_000), 48_000);
+        assert_eq!(AudioFormat::M4a.rate_for(96_000), 96_000);
+        assert_eq!(AudioFormat::Flac.rate_for(192_000), 192_000);
+        assert_eq!(audio_targets(["flac", "ogg", "opus"]), AudioFormat::ALL);
+        assert!(!audio_targets(["mp3"]).contains(&AudioFormat::Mp3), "MP3 to MP3 is not offered");
         let flacs = audio_targets(["flac", "flac"]);
         assert!(!flacs.contains(&AudioFormat::Flac), "FLAC to FLAC is not a conversion");
         assert_eq!(flacs.len(), AudioFormat::ALL.len() - 1);
