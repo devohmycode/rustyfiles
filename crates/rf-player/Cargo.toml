@@ -9,6 +9,8 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 rayon.workspace = true
+# (the converter's sound files: decoded here, written by it)
+rf-convert.workspace = true
 filmcraft-media.workspace = true
 filmcraft-codecs.workspace = true
 filmcraft-frame.workspace = true

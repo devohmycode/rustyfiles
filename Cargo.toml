@@ -22,6 +22,10 @@ filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "c2f6
 filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+# (the converter's sound targets: our FLAC and AAC encoders, and the MP4 writer for .m4a; the last two were already built in as filmcraft-codecs' own)
+filmcraft-flac = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+filmcraft-aac = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
+filmcraft-isobmff = { git = "https://github.com/storytold/filmcraft", rev = "c2f65871e998cca4700a74dbcf9348cab51fb06b" }
 # (exactly this version: a newer one asks for a newer gpui-pre-windows, which our fork below would then no longer replace)
 gpui-kit = "=0.9.0"
 anyhow = "1"

@@ -638,11 +638,17 @@ impl FolderView {
                 None => Item::sub(t!("Sıkıştır"), compress_icon, sub_items),
             });
         }
-        // pictures: into another format, next to the originals (the converter; nothing for a selection that is not all pictures)
+        // pictures, or sound files: into another format, next to the originals (the converter; nothing for a selection that is not all
+        // pictures or all sound files)
         if mp.convert && !in_archive {
             let targets = convert_targets(items);
             if !targets.is_empty() {
                 v.push(Item::sub(t!("Dönüştür"), icon(L::Replace), convert_menu(items, &targets)));
+            } else {
+                let sounds = sound_targets(items);
+                if !sounds.is_empty() {
+                    v.push(Item::sub(t!("Dönüştür"), icon(L::Replace), sound_menu(items, &sounds)));
+                }
             }
         }
         // a .torrent file, with HyperDownload installed: downloaded next to it
@@ -1222,6 +1228,27 @@ fn archive_stem(items: &[PathBuf]) -> Option<(PathBuf, String)> {
 fn convert_targets(items: &[PathBuf]) -> Vec<rf_convert::PictureFormat> {
     let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
     rf_convert::picture_targets(exts.iter().map(String::as_str))
+}
+
+/// The sound formats the selection `items` can be converted to; empty when one of them is no sound file the converter takes. By the
+/// names alone, as [`convert_targets`].
+fn sound_targets(items: &[PathBuf]) -> Vec<rf_convert::AudioFormat> {
+    let exts: Vec<String> = items.iter().map(|p| rf_convert::ext_of(p)).collect();
+    rf_convert::audio_targets(exts.iter().map(String::as_str))
+}
+
+/// The "Dönüştür" submenu of sound files: one row a target format. A click converts every selected file, next to its original,
+/// with the usual settings (AAC at 256 kbit/s for two channels; WAV and FLAC keep a 24-bit source's depth).
+fn sound_menu(items: &[PathBuf], targets: &[rf_convert::AudioFormat]) -> Vec<Item> {
+    targets
+        .iter()
+        .map(|&format| {
+            let items = items.to_vec();
+            Item::action(format.label(), icon(L::FileMusic), move |_, cx| {
+                crate::status_center::convert_sounds(cx, items.clone(), format, rf_convert::AudioOptions::default())
+            })
+        })
+        .collect()
 }
 
 /// The "Dönüştür" submenu: one row a target format. A click converts every selected picture, next to its original, as the

@@ -7,6 +7,7 @@ mod player;
 mod present;
 mod source;
 mod stream;
+pub mod transcode;
 
 pub use audio_out::{AudioSink, NullSink, wasapi_sink};
 pub use clock::Clock;

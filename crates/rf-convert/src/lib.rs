@@ -12,12 +12,18 @@
 //! * 8 bits a channel: a 16-bit or HDR picture loses depth, and colour profiles and EXIF are not carried over (the platform hands
 //!   the picture upright, so nothing ends up turned);
 //! * WebP is written without loss only: there is no lossy WebP encoder in pure Rust.
+//!
+//! Step 2 is sound files: see [`audio`].
+
+pub mod audio;
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
 use image::{ExtendedColorType, ImageEncoder};
+
+pub use audio::{AudioFormat, AudioOptions, AudioShape, AudioWriter, audio_targets, is_audio};
 
 /// A picture format the converter writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

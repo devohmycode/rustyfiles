@@ -1492,6 +1492,29 @@ pub fn convert_pictures(cx: &mut App, sources: Vec<std::path::PathBuf>, format: 
     });
 }
 
+/// Sound files into `format`, each next to its original, as [`convert_pictures`] does pictures (the work: `rf_player::transcode`).
+pub fn convert_sounds(cx: &mut App, sources: Vec<std::path::PathBuf>, format: rf_convert::AudioFormat, options: rf_convert::AudioOptions) {
+    let title = format!("{} {} → {}", t!("Dönüştürülüyor:"), named(&sources), format.label());
+    start(cx, title, move |t| {
+        let progress = |done: u32, total: u32, name: &str| (t.on_progress)(total, done, Some(name.to_string()));
+        let outcomes = rf_player::transcode::sounds(&sources, format, &options, &t.cancel, &progress);
+        let failed: Vec<(String, String)> = outcomes
+            .iter()
+            .filter_map(|o| o.result.as_ref().err().map(|e| (rf_core::history::display_name(&o.source), format!("{e:#}"))))
+            .collect();
+        for (name, why) in &failed {
+            log::warn!("convert to {}: {name}: {why}", format.label());
+        }
+        match failed.first() {
+            Some((name, why)) => anyhow::bail!(
+                "{}",
+                t!("{n} dosya dönüştürülemedi. İlki: {name}: {why}").replace("{n}", &failed.len().to_string()).replace("{name}", name).replace("{why}", why)
+            ),
+            None => Ok(outcomes.len() == sources.len()),
+        }
+    });
+}
+
 /// A place only Windows' own engine reaches: an item of a shell folder (a phone's, `::{...}`) or of an FTP server.
 fn is_shell_name(p: &std::path::Path) -> bool {
     p.to_string_lossy().starts_with("::") || rf_win::ftp::is_ftp(p)

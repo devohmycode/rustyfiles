@@ -2129,6 +2129,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-flac"
+version = "0.8.0"
+source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
+dependencies = [
+ "filmcraft-bitstream",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "filmcraft-frame"
 version = "0.8.0"
 source = "git+https://github.com/storytold/filmcraft?rev=c2f65871e998cca4700a74dbcf9348cab51fb06b#c2f65871e998cca4700a74dbcf9348cab51fb06b"
@@ -6724,6 +6733,9 @@ name = "rf-convert"
 version = "1.1.2"
 dependencies = [
  "anyhow",
+ "filmcraft-aac",
+ "filmcraft-flac",
+ "filmcraft-isobmff",
  "image",
  "jxl-oxide",
  "rf-jxl",
@@ -6808,6 +6820,7 @@ dependencies = [
  "filmcraft-media",
  "filmcraft-time",
  "rayon",
+ "rf-convert",
  "ureq",
  "windows 0.62.2",
 ]

@@ -10,6 +10,9 @@ publish.workspace = true
 anyhow.workspace = true
 image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "qoi"] }
 rf-jxl = { path = "../rf-jxl" }
+filmcraft-flac.workspace = true
+filmcraft-aac.workspace = true
+filmcraft-isobmff.workspace = true
 
 [dev-dependencies]
 # (the reference decoder for our own JPEG XL files, as in rf-jxl's tests)
