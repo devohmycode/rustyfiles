@@ -1,21 +1,26 @@
 //! PDF: Windows' own PDF engine (`rf_win::look::pdf`) on a worker thread. Pages are laid out at
 //! their real proportions right away and rendered as they scroll into view, at the window's
 //! width; only the pages near the view are kept in memory.
+//!
+//! "Bu sayfanın metnini kopyala" reads the page in view with Windows' own OCR engine, on this PC, and puts its text on the clipboard:
+//! a scanned page has no text of its own to select.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_win::look::pdf::{Pdf, PdfError};
+use rf_win::ocr::OcrError;
 use rf_win::thumbs::Bgra;
 
-use crate::look::viewer::{Prepared, Probe, ThemeChoice, Viewer};
+use crate::look::viewer::{MoreItem, Prepared, Probe, ThemeChoice, Viewer};
 use crate::t;
 
 /// Pages kept rendered around the one in view.
@@ -112,6 +117,13 @@ impl Viewer for PdfViewer {
     fn render(&mut self, _window: &mut Window, _cx: &mut App) -> AnyElement {
         self.view.as_ref().map_or_else(|| div().into_any_element(), |v| v.clone().into_any_element())
     }
+    fn more_menu(&self) -> Vec<MoreItem> {
+        let Some(v) = self.view.clone() else { return vec![] };
+        vec![MoreItem {
+            label: t!("Bu sayfanın metnini kopyala").into(),
+            action: Rc::new(move |_: &mut Window, cx: &mut App| v.update(cx, |v, cx| v.copy_page_text(cx))),
+        }]
+    }
     fn cleanup(&mut self) {
         // dropping the view closes the request channel: the worker ends
         self.view = None;
@@ -174,6 +186,32 @@ fn worker(path: PathBuf, opened: mpsc::Sender<Result<Vec<(f32, f32)>, String>>, 
     }
 }
 
+/// What "Bu sayfanın metnini kopyala" is doing, or did (shown at the bottom for a moment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageText {
+    Reading,
+    Copied,
+    NoText,
+    NoLanguage,
+    Failed,
+}
+
+fn page_text_words(t: PageText) -> &'static str {
+    match t {
+        PageText::Reading => t!("Metin okunuyor…"),
+        PageText::Copied => t!("Metin panoya kopyalandı"),
+        PageText::NoText => t!("Bu sayfada metin bulunamadı"),
+        PageText::NoLanguage => t!("Windows'ta OCR dili yüklü değil"),
+        PageText::Failed => t!("Metin okunamadı"),
+    }
+}
+
+/// The page most in view: the top one, or the next one once more than half of the top one has scrolled away.
+fn page_in_view(top: usize, scrolled_into_top: f32, top_height: f32, pages: usize) -> usize {
+    let next = top + usize::from(top_height > 0.0 && scrolled_into_top > top_height / 2.0);
+    next.min(pages.saturating_sub(1))
+}
+
 pub struct PdfView {
     /// Page sizes in DIPs.
     sizes: Vec<(f32, f32)>,
@@ -182,6 +220,11 @@ pub struct PdfView {
     images: HashMap<u32, (u32, Arc<RenderImage>)>,
     pending: HashSet<(u32, u32)>,
     req: mpsc::Sender<(u32, u32)>,
+    /// The width pages are shown at (logical px), from the last layout.
+    avail: f32,
+    /// "Bu sayfanın metnini kopyala": what it is doing, and until when its answer stays.
+    text: Option<(PageText, Instant)>,
+    text_task: Option<Task<()>>,
     _task: Task<()>,
 }
 
@@ -220,7 +263,64 @@ impl PdfView {
                 }
             }
         });
-        Self { sizes, error, list, images: HashMap::new(), pending: HashSet::new(), req, _task: task }
+        Self { sizes, error, list, images: HashMap::new(), pending: HashSet::new(), req, avail: 800., text: None, text_task: None, _task: task }
+    }
+
+    /// The width and height page `ix` is shown at, for an area `avail` px wide: the window's width, never larger than 2x the page's
+    /// own size.
+    fn shown(&self, ix: usize, avail: f32) -> Option<(f32, f32)> {
+        let &(pw, ph) = self.sizes.get(ix)?;
+        let w = avail.min(pw * 2.0);
+        Some((w, w * ph / pw.max(1.0)))
+    }
+
+    /// Reads the page in view (the picture already rendered for the screen) off the UI thread, and copies its text.
+    fn copy_page_text(&mut self, cx: &mut Context<Self>) {
+        if self.error.is_some() || self.sizes.is_empty() || matches!(self.text, Some((PageText::Reading, _))) {
+            return;
+        }
+        let top = self.list.logical_scroll_top();
+        let top_height = self.shown(top.item_ix, self.avail).map_or(0.0, |(_, h)| h);
+        let page = page_in_view(top.item_ix, f32::from(top.offset_in_item), top_height, self.sizes.len()) as u32;
+        let Some((_, img)) = self.images.get(&page).cloned() else {
+            return self.tell(PageText::Failed, cx);
+        };
+        self.text = Some((PageText::Reading, Instant::now()));
+        cx.notify();
+        let work = cx.background_spawn(async move {
+            let size = img.size(0);
+            let data = img.as_bytes(0).ok_or_else(|| OcrError::Failed("the page has no pixels".into()))?.to_vec();
+            rf_win::ocr::recognize(&Bgra { width: size.width.0 as u32, height: size.height.0 as u32, data })
+        });
+        self.text_task = Some(cx.spawn(async move |this, cx| {
+            let read = work.await;
+            let _ = this.update(cx, |v, cx| {
+                let answer = match read {
+                    Ok(t) if t.is_empty() => PageText::NoText,
+                    Ok(t) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(t.all()));
+                        PageText::Copied
+                    }
+                    Err(OcrError::NoLanguage) => PageText::NoLanguage,
+                    Err(e) => {
+                        log::warn!("pdf page {page}: {e}");
+                        PageText::Failed
+                    }
+                };
+                v.tell(answer, cx);
+            });
+        }));
+    }
+
+    /// The answer stays at the bottom for a moment.
+    fn tell(&mut self, t: PageText, cx: &mut Context<Self>) {
+        const SHOWN: Duration = Duration::from_millis(1800);
+        self.text = Some((t, Instant::now() + SHOWN));
+        self.text_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHOWN + Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
     }
 
     /// Real sizes of pages that were assumed to be the first page's size: only pages that differ
@@ -254,11 +354,10 @@ impl PdfView {
     }
 
     fn render_page(&mut self, ix: usize, window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
-        let Some(&(pw, ph)) = self.sizes.get(ix) else { return div().into_any_element() };
         let avail = (f32::from(window.bounds().size.width) - 2.0 * PAD).max(100.0);
+        self.avail = avail;
         // shown at the window's width, never larger than 2x the page's own size
-        let w = avail.min(pw * 2.0);
-        let h = w * ph / pw.max(1.0);
+        let Some((w, h)) = self.shown(ix, avail) else { return div().into_any_element() };
         let scale = window.scale_factor();
         let want = (((w * scale) / WIDTH_STEP).ceil() * WIDTH_STEP) as u32;
         let page = ix as u32;
@@ -298,10 +397,36 @@ impl Render for PdfView {
                 .child(div().max_w(px(420.)).text_center().child(e.clone()))
                 .into_any_element();
         }
+        let said = self.text.filter(|(t, until)| *t == PageText::Reading || Instant::now() < *until).map(|(t, _)| t);
         div()
+            .relative()
             .size_full()
             .bg(gpui_kit::rgb(0x2B2B2B))
             .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_page(ix, window, cx))).size_full())
+            .when_some(said, |d, t| {
+                d.child(
+                    div().absolute().left_0().right_0().bottom(px(16.)).flex().justify_center().child(
+                        div().px_3().py_1().rounded(px(8.)).bg(hsla(0., 0., 0., 0.7)).text_color(white()).text_sm().child(page_text_words(t)),
+                    ),
+                )
+            })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_in_view;
+
+    #[test]
+    fn the_page_in_view_is_the_top_one_until_more_than_half_of_it_has_scrolled_away() {
+        assert_eq!(page_in_view(0, 0.0, 1000.0, 5), 0);
+        assert_eq!(page_in_view(0, 499.0, 1000.0, 5), 0);
+        assert_eq!(page_in_view(0, 501.0, 1000.0, 5), 1);
+        assert_eq!(page_in_view(3, 900.0, 1000.0, 5), 4);
+        // the last page stays the last one, and a page of unknown height counts as the top one
+        assert_eq!(page_in_view(4, 900.0, 1000.0, 5), 4);
+        assert_eq!(page_in_view(2, 900.0, 0.0, 5), 2);
+        assert_eq!(page_in_view(0, 0.0, 1000.0, 0), 0);
     }
 }

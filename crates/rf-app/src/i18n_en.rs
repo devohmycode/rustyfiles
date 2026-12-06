@@ -861,6 +861,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Bildirim alanında DirectLook simgesi", "DirectLook icon in the notification area"),
     ("rustyfiles arka planda çalışırken gösterilmez: tek simge rustyfiles'ınkidir", "Not shown while rustyfiles runs in the background: then rustyfiles' icon is the only one"),
     ("Bu PDF'te sayfa yok.", "This PDF has no pages."),
+    ("Bu sayfanın metnini kopyala", "Copy this page's text"),
+    ("Bu sayfada metin bulunamadı", "No text found on this page"),
     ("1 sayfa", "1 page"),
     ("sayfa", "pages"),
     ("Bu PDF parola ile korunuyor; DirectLook parolalı PDF'leri henüz açmıyor.", "This PDF is protected with a password; DirectLook doesn't open those yet."),
