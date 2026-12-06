@@ -1748,6 +1748,31 @@ impl Workspace {
         cx.notify();
     }
 
+    /// "Panelleri eşitle…": the preview of what synchronizing the two panes' folders would copy and send to the Recycle Bin. A tab
+    /// with one pane gets its second pane first, and nothing else: it shows the same folder, which there is no synchronizing with.
+    fn sync_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        if self.tabs[ix].right.is_none() {
+            self.toggle_dual_pane(window, cx);
+            return;
+        }
+        let Tab { left, right, .. } = self.tabs[ix].clone();
+        let Some(right) = right else { return };
+        let folder = |v: &Entity<FolderView>| v.read(cx).compared_folder().map(Path::to_path_buf);
+        let (Some(l), Some(r)) = (folder(&left), folder(&right)) else {
+            crate::prompt::show(
+                t!("İki panelde de bir klasör açın"),
+                Some(t!("Eşitleme iki panelin gösterdiği klasörler arasında yapılır. Arama sonuçları, arşivler ve Bu Bilgisayar gibi yerler eşitlenemez.").to_string()),
+                None,
+                vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))],
+                window,
+                cx,
+            );
+            return;
+        };
+        crate::pane_sync::open(l, r, window, cx);
+    }
+
     /// The files that only their contents can tell apart (same name, size and time in both panes) read and compared, the tab's
     /// comparison started first if it is not on.
     fn compare_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5746,6 +5771,17 @@ impl Workspace {
                         .children(crate::folder_view::compare::summary_chips(&marks.summary, p))
                         .child(
                             div()
+                                .id("cmp-sync")
+                                .p_0p5()
+                                .rounded(theme::RADIUS_SM)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover).text_color(p.text))
+                                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Panelleri eşitle…")).build(w, cx))
+                                .child(Icon::new(L::FolderSync).size(px(12.)))
+                                .on_click(|_, window, cx| window.dispatch_action(Box::new(SyncPanes), cx)),
+                        )
+                        .child(
+                            div()
                                 .id("cmp-end")
                                 .p_0p5()
                                 .rounded(theme::RADIUS_SM)
@@ -7119,7 +7155,7 @@ impl Render for Workspace {
         let pane_shown = self.preview_open && self.compact.is_none() && room_for_preview && self.active_tab().read(cx).location().path().is_some();
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
-        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx) || crate::torrent_choice::is_open(window, cx);
+        let overlay_open = crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::pane_sync::is_open(window, cx) || crate::prop_chooser::is_open(window, cx) || crate::torrent_choice::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
@@ -7355,6 +7391,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleDualPane, window, cx| this.toggle_dual_pane(window, cx)))
             .on_action(cx.listener(|this, _: &ComparePanes, window, cx| this.toggle_compare(window, cx)))
             .on_action(cx.listener(|this, _: &CompareContents, window, cx| this.compare_contents(window, cx)))
+            .on_action(cx.listener(|this, _: &SyncPanes, window, cx| this.sync_panes(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleShelf, _, cx| this.toggle_shelf(cx)))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, _| this.toggle_always_on_top(window)))
@@ -7599,6 +7636,7 @@ impl Render for Workspace {
             .children(crate::torrent_choice::overlay(window, cx))
             .children(crate::conflict_dialog::current(window, cx))
             .children(crate::organizer::overlay(window, cx))
+            .children(crate::pane_sync::overlay(window, cx))
             .children(self.bulk.clone().map(|br| {
                 div()
                     .absolute()

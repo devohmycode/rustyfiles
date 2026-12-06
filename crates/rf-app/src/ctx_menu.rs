@@ -1142,6 +1142,7 @@ impl FolderView {
                             .checked(self.is_compared())
                             .hint("Shift+F2"),
                     );
+                    v.push(Item::action(t!("Panelleri eşitle…"), icon(L::FolderSync), |w, cx| w.dispatch_action(Box::new(crate::actions::SyncPanes), cx)));
                 }
                 v.push(Item::action(t!("Raf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
                 v

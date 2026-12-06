@@ -11,6 +11,7 @@ pub mod navtree;
 pub mod openrules;
 pub mod organize;
 pub mod panecompare;
+pub mod panesync;
 pub mod previewpane;
 pub mod recycle_bin;
 pub mod propcols;

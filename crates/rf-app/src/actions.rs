@@ -81,6 +81,8 @@ gpui_kit::actions!(
         ComparePanes,
         /// The files of the same name, size and time in the two compared panes read and compared byte by byte.
         CompareContents,
+        /// The preview of synchronizing the two panes' folders (mirror, update or both ways).
+        SyncPanes,
         ToggleCommandPalette,
         SearchFolderHistory,
         SearchTabs,

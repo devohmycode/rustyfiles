@@ -61,6 +61,7 @@ mod open_rules_page;
 mod ops;
 mod multi_rename;
 mod organizer;
+mod pane_sync;
 mod picker;
 mod nav_touch;
 mod ui_stall;
