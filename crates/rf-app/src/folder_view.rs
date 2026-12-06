@@ -2466,6 +2466,12 @@ impl FolderView {
                         let _ = tx.unbounded_send(Msg::Done(Ok(n)));
                         return;
                     }
+                    // "size:>1GB", "modified:thisweek": taken out of the text, which is then searched by name as before, and asked of
+                    // each file found (the name index knows names only). With them most of what the name finds is left out: more of it
+                    // is looked through.
+                    let (query, criteria) = rf_core::searchfilter::split(&query);
+                    let check = (!criteria.is_empty()).then(|| criteria.at(chrono::Local::now()));
+                    let cap: usize = if check.is_some() { 500_000 } else { 50_000 };
                     // 1. our name index (milliseconds) when it covers this folder
                     let glob = query.contains(['*', '?']);
                     // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
@@ -2481,21 +2487,21 @@ impl FolderView {
                         let mut paths = Vec::new();
                         for (drive, state, _, _) in rf_win::indexer::status() {
                             if state == rf_win::indexer::State::Ready
-                                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, 50_000usize.saturating_sub(paths.len()))
+                                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, cap.saturating_sub(paths.len()))
                             {
                                 paths.extend(found);
                             }
                         }
-                        let n = send_index_hits(&paths, &tx, &cancel);
+                        let n = send_index_hits(&paths, &tx, &cancel, check);
                         log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
                         let _ = tx.unbounded_send(Msg::Done(Ok(n)));
                         return;
                     }
                     // (Windows Search gave up on: the walk keeps saying so)
                     let mut windows_silent = false;
-                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, 50_000) {
+                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, cap) {
                         let looked_up = t_index.elapsed();
-                        found = send_index_hits(&paths, &tx, &cancel);
+                        found = send_index_hits(&paths, &tx, &cancel, check);
                         log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
                         seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
                     }
@@ -2503,7 +2509,8 @@ impl FolderView {
                     //    our index, only what it adds (matches inside files)
                     // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
                     // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
-                    let indexed = use_index && !glob && {
+                    // (only a size or a date, no name: Windows' search would list the whole folder)
+                    let indexed = use_index && !glob && !query.trim().is_empty() && {
                         let r = root.clone();
                         within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
                             log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
@@ -2529,6 +2536,9 @@ impl FolderView {
                                 let mut ps = Vec::with_capacity(hits.len());
                                 for h in hits {
                                     if !include_hidden && h.entry.is_hidden() {
+                                        continue;
+                                    }
+                                    if check.is_some_and(|c| !c.keeps(h.entry.is_dir(), h.entry.size, h.entry.modified_ms)) {
                                         continue;
                                     }
                                     if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
@@ -2584,6 +2594,9 @@ impl FolderView {
                         let mut es = Vec::with_capacity(hits.len());
                         let mut ps = Vec::with_capacity(hits.len());
                         for h in hits {
+                            if check.is_some_and(|c| !c.keeps(h.entry.is_dir(), h.entry.size, h.entry.modified_ms)) {
+                                continue;
+                            }
                             let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
                             ps.push(parent);
                             es.push(h.entry);
@@ -9368,15 +9381,20 @@ mod tagged_hit_tests {
 /// Name-index hits to rows: each path is looked up (size, dates, attributes) on 8 threads, 2 000
 /// at a time, and sent in order; paths gone since they were indexed are left out. Returns how
 /// many were sent.
-fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &AtomicBool) -> usize {
+/// `check`: the size and date a search asks for (`size:`, `modified:`); the files outside them are not sent.
+fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &AtomicBool, check: Option<rf_core::searchfilter::Check>) -> usize {
     use std::os::windows::fs::MetadataExt;
     let ms = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
     let row = |p: &PathBuf| -> Option<(Entry, Arc<std::path::Path>)> {
         let m = std::fs::symlink_metadata(p).ok()?;
         let kind = if m.is_dir() { rf_core::EntryKind::Dir } else { rf_core::EntryKind::File };
+        let (size, modified) = (if m.is_dir() { 0 } else { m.len() }, ms(m.modified()));
+        if check.is_some_and(|c| !c.keeps(m.is_dir(), size, modified)) {
+            return None;
+        }
         let name = p.file_name()?.to_string_lossy().into_owned();
         let parent: Arc<std::path::Path> = p.parent().unwrap_or(p).into();
-        Some((Entry::new(&name, kind, if m.is_dir() { 0 } else { m.len() }, ms(m.modified()), ms(m.created()), m.file_attributes()), parent))
+        Some((Entry::new(&name, kind, size, modified, ms(m.created()), m.file_attributes()), parent))
     };
     let mut sent = 0usize;
     for batch in paths.chunks(2000) {

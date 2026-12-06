@@ -8,6 +8,8 @@ pub mod history;
 pub mod hotkey;
 pub mod tr;
 pub mod namefilter;
+// `size:>1GB` and `modified:thisweek` in a search text
+pub mod searchfilter;
 pub mod navtree;
 pub mod openrules;
 pub mod organize;
