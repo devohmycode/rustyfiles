@@ -22,6 +22,9 @@ pub enum UndoOp {
     Flattened { dir: PathBuf, rec: crate::ops::Flattened },
     /// One run of the folder organizer (all its moves, renames and recycled files).
     Organized { rec: crate::organizer::Record },
+    /// One synchronization of two panes: (source, copy) of what it copied, (original, place in the Recycle Bin) of what it sent
+    /// there.
+    Synced { copies: Vec<(PathBuf, PathBuf)>, recycled: Vec<(PathBuf, PathBuf)> },
 }
 
 static STACK: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
@@ -48,6 +51,7 @@ fn label(op: &UndoOp) -> &'static str {
         UndoOp::Recycled { .. } => t!("Silme"),
         UndoOp::Flattened { .. } => t!("Klasörü düzleştirme"),
         UndoOp::Organized { .. } => t!("Düzenleme"),
+        UndoOp::Synced { .. } => t!("Eşitleme"),
     }
 }
 
@@ -72,6 +76,7 @@ pub fn last_made(path: &std::path::Path) -> bool {
 fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
     match stack.last() {
         Some(UndoOp::Transferred { pairs, .. } | UndoOp::Recycled { pairs }) => pairs.iter().any(|(_, made)| made == path),
+        Some(UndoOp::Synced { copies, recycled }) => copies.iter().chain(recycled).any(|(_, made)| made == path),
         _ => false,
     }
 }
@@ -116,8 +121,9 @@ pub fn forget_organized(token: u64) -> bool {
 }
 
 fn undo_op(op: UndoOp, cx: &mut App) {
-    // creating an item can't be replayed (its contents may have changed), everything else can
-    if !matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. }) {
+    // creating an item can't be replayed (its contents may have changed), everything else can; nor can a synchronization, which
+    // is made again from its preview (the folders may have changed since)
+    if !matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. } | UndoOp::Synced { .. }) {
         REDO.lock().push(op.clone());
     }
     match op {
@@ -170,6 +176,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
             crate::status_center::start(cx, format!("{} {name}", t!("Geri alınıyor: düzleştirme →")), move |_| crate::ops::unflatten(&rec));
         }
         UndoOp::Organized { rec } => crate::organizer::undo_run(rec, None, cx),
+        UndoOp::Synced { copies, recycled } => crate::pane_sync::undo(copies, recycled, cx),
     }
 }
 
@@ -185,7 +192,7 @@ pub fn redo(cx: &mut App) {
                 rf_win::fileops::rename(&from, &name)
             });
         }
-        UndoOp::Created { .. } | UndoOp::CreatedAll { .. } => {}
+        UndoOp::Created { .. } | UndoOp::CreatedAll { .. } | UndoOp::Synced { .. } => {}
         UndoOp::Transferred { kind, pairs } => {
             let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
             for (src, dst) in pairs {

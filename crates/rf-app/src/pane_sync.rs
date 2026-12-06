@@ -1,10 +1,13 @@
 //! "Panelleri eşitle": what synchronizing the two panes' folders would copy and send to the Recycle Bin, shown as a layer over
 //! the window before anything is done. The plan is `rf_core::panesync`; it is made off the UI thread and made again whenever the
-//! way (mirror, update, two-way), the direction or the contents check changes.
+//! way (mirror, update, two-way), the direction or the contents check changes. "Uygula" runs the ticked steps as one Status
+//! Center job, which is one entry of the undo journal.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as L;
@@ -12,7 +15,9 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::organize::summary::show_path;
-use rf_core::panesync::{self, ClashWhy, Disk, Mode, Node, Op, Options, Plan, Refusal, Step, Totals, Why};
+use rf_core::panesync::{self, ClashWhy, Disk, Facts, Mode, Node, Op, Options, Plan, Refusal, Step, Totals, Why};
+use rf_core::touched::{Mapped, Touched};
+use rf_win::fileops::{Tracker, Transfer};
 
 use crate::t;
 use crate::theme::{self, Palette};
@@ -209,6 +214,20 @@ impl SyncView {
         }
     }
 
+    /// Runs the ticked steps and closes the preview. A plan whose walk was stopped is not run: it is not whole.
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(&self.state, State::Ready { plan, .. } if plan.cancelled) {
+            return;
+        }
+        let steps: Vec<Step> = self.picked().into_iter().cloned().collect();
+        if steps.is_empty() {
+            return;
+        }
+        let (left, right) = (self.left.clone(), self.right.clone());
+        close(window, cx);
+        run(left, right, steps, cx);
+    }
+
     fn move_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
         let n = self.rows();
         if n == 0 {
@@ -222,6 +241,8 @@ impl SyncView {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev.keystroke.key.as_str() {
             "escape" => close(window, cx),
+            // (Enter on a focused button is that button's own click)
+            "enter" if self.focus.is_focused(window) => self.apply(window, cx),
             "down" => self.move_cursor(1, cx),
             "up" => self.move_cursor(-1, cx),
             "pagedown" => self.move_cursor(10, cx),
@@ -661,7 +682,8 @@ impl Render for SyncView {
                 )
             })
             .child(div().flex_1())
-            .child(button("sync-cancel", t!("Kapat"), false, true, &p).on_click(cx.listener(|_, _, window, cx| close(window, cx))));
+            .child(button("sync-cancel", if total == 0 { t!("Kapat") } else { t!("İptal") }, false, true, &p).on_click(cx.listener(|_, _, window, cx| close(window, cx))))
+            .when(total > 0, |d| d.child(button("sync-apply", t!("Uygula"), true, picked > 0, &p).on_click(cx.listener(|this, _, window, cx| this.apply(window, cx)))));
 
         div()
             .id("pane-sync")
@@ -695,4 +717,225 @@ impl Render for SyncView {
                     .with_animation("pane-sync-in", Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()), |el, t| el.opacity(t).mt(px(10. * (1. - t)))),
             )
     }
+}
+
+// ------------------------------------------------------------------ applying
+
+/// What became of a run's steps.
+#[derive(Default)]
+struct Outcome {
+    /// (item, why) of the steps left alone.
+    skipped: Vec<(PathBuf, &'static str)>,
+    /// (source, copy) of what was copied, as the copy engine gives them (a folder once).
+    copies: Vec<(PathBuf, PathBuf)>,
+    /// (original place, place in the Recycle Bin) of what went there.
+    recycled: Vec<(PathBuf, PathBuf)>,
+    errors: Vec<String>,
+}
+
+/// The settings a run copies and recycles with, read on the UI thread before it starts.
+#[derive(Clone, Copy)]
+struct Engine {
+    fast: bool,
+    fast_bin: bool,
+    verify: rf_win::fastcopy::Verify,
+    limit: u64,
+}
+
+/// An item as it is now (`Ok(None)`: not there; `Err`: it can't be told, the folder above it is gone or can't be read).
+fn facts_now(path: &Path) -> Result<Option<Facts>, ()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Err(()) };
+    rf_win::listing::stat_entry(dir, &name.to_string_lossy()).map(|e| e.map(|e| Facts::of(&Node::of(&e)))).map_err(|_| ())
+}
+
+/// Runs `steps` as a Status Center job: what changed since the preview is left alone, what goes to the Recycle Bin goes first (a
+/// replaced item before its new copy comes), then the copies, one per folder they go into. The whole run is one undo entry.
+fn run(left: PathBuf, right: PathBuf, steps: Vec<Step>, cx: &mut App) {
+    let s = cx.global::<crate::settings::Settings>();
+    let engine = Engine { fast: s.fast_file_ops, fast_bin: s.fast_recycle, verify: s.copy_verify.engine(), limit: u64::from(s.copy_speed_limit) << 20 };
+    rf_win::fastcopy::DROP_WSL_ZONE.store(s.wsl_drop_zone, Ordering::Relaxed);
+    rf_win::fastcopy::set_disk_overrides(s.copy_disk_kinds.iter().map(|(drive, kind)| (drive.clone(), *kind)).collect());
+    // nothing of ours may hold a folder that goes to the Recycle Bin (issue 1236)
+    let going: Vec<PathBuf> = steps.iter().filter(|s| s.op != Op::Copy).map(|s| s.paths(&left, &right).1).collect();
+    crate::workspace::release_paths(&going, cx);
+    let outcome: Arc<Mutex<Option<Outcome>>> = Arc::default();
+    let shared = outcome.clone();
+    let touched: Arc<Mutex<Touched>> = Arc::default();
+    let noted = touched.clone();
+    let mark = Arc::new(Mutex::new(None::<PathBuf>));
+    let marker = mark.clone();
+    let id_cell = Rc::new(Cell::new(0u64));
+    let id_for_done = id_cell.clone();
+    let title = format!("{} {} ⇄ {}", t!("Eşitleniyor:"), rf_core::history::display_name(&left), rf_core::history::display_name(&right));
+    let id = crate::status_center::start_with_id(
+        cx,
+        title,
+        move |t| {
+            // (the panes on either folder are read again when it is over: a network drive sends no change notices)
+            *noted.lock().unwrap() = Touched::by_delete(&[left.clone(), right.clone()], Mapped::new(rf_win::drives::mapped_drives()), rf_win::localized::is_network);
+            let mut out = Outcome::default();
+            let r = apply_steps(&left, &right, &steps, engine, &t, &mut out);
+            if !out.copies.is_empty() || !out.recycled.is_empty() {
+                *marker.lock().unwrap() = out.copies.first().map(|(_, made)| made.clone()).or_else(|| out.recycled.first().map(|(_, bin)| bin.clone()));
+                crate::undo::push(crate::undo::UndoOp::Synced { copies: out.copies.clone(), recycled: out.recycled.clone() });
+            }
+            let first_error = out.errors.first().cloned();
+            let errors = out.errors.len();
+            for e in &out.errors {
+                log::warn!("pane sync: {e}");
+            }
+            *shared.lock().unwrap() = Some(out);
+            let ok = r?;
+            if let Some(e) = first_error {
+                let n = crate::organizer::plural(errors, t!("1 adım yapılamadı"), t!("{n} adım yapılamadı"));
+                anyhow::bail!("{n} · {e}");
+            }
+            Ok(ok)
+        },
+        Some(Box::new(move |_ok, cx| {
+            crate::workspace::reread_touched(&std::mem::take(&mut *touched.lock().unwrap()), cx);
+            crate::workspace::reload_bins(cx);
+            if let Some(out) = outcome.lock().unwrap().take() {
+                finish(id_for_done.get(), &out, cx);
+            }
+        })),
+    );
+    crate::status_center::set_extras(cx, id, None, None, Some(mark));
+    id_cell.set(id);
+}
+
+/// The worker's part of [`run`]. `Ok(false)`: cancelled.
+fn apply_steps(left: &Path, right: &Path, steps: &[Step], engine: Engine, t: &Arc<Tracker>, out: &mut Outcome) -> anyhow::Result<bool> {
+    let cancelled = || t.cancel.load(Ordering::Relaxed);
+    // 1. what still is as the preview showed it
+    let mut live: Vec<&Step> = Vec::new();
+    for (i, s) in steps.iter().enumerate() {
+        if cancelled() {
+            return Ok(false);
+        }
+        (t.on_progress)(steps.len() as u32, i as u32, Some(s.target_rel().display().to_string()));
+        let (from, to) = s.paths(left, right);
+        let holds = match (facts_now(&from), facts_now(&to)) {
+            (Ok(source), Ok(target)) => s.still_holds(source, target),
+            _ => false,
+        };
+        if holds {
+            live.push(s);
+        } else {
+            out.skipped.push((to, t!("önizlemeden sonra değişti")));
+        }
+    }
+    // 2. the Recycle Bin, before the copies: a replaced item has to make room for its new copy
+    let going: Vec<PathBuf> = live.iter().filter(|s| s.op != Op::Copy).map(|s| s.paths(left, right).1).collect();
+    if !going.is_empty() {
+        rf_win::preview_host::release_paths(&going, Duration::from_secs(2));
+        let rest = if engine.fast_bin { rf_win::fastrecycle::recycle(&going, t) } else { going.clone() };
+        let r = if rest.is_empty() { Ok(true) } else { rf_win::fileops::delete_tracked(&rest, false, t.clone()) };
+        out.recycled = std::mem::take(&mut *t.results.lock().unwrap());
+        match r {
+            Err(e) => out.errors.push(e.to_string()),
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+        }
+        if cancelled() {
+            return Ok(false);
+        }
+    }
+    // 3. the copies; a replaced item that is still there (it could not go to the Recycle Bin) keeps its place
+    let mut copies: Vec<&Step> = Vec::new();
+    for s in live.into_iter().filter(|s| s.op != Op::Recycle) {
+        let to = s.paths(left, right).1;
+        if s.op == Op::Replace && !matches!(facts_now(&to), Ok(None)) {
+            out.skipped.push((to, t!("Geri Dönüşüm Kutusu'na gönderilemedi")));
+            continue;
+        }
+        copies.push(s);
+    }
+    for (dest, sources) in panesync::copy_groups(copies, left, right) {
+        if cancelled() {
+            return Ok(false);
+        }
+        t.set_verify(engine.verify);
+        t.limit.store(engine.limit, Ordering::Relaxed);
+        let r = if engine.fast { rf_win::fastcopy::transfer(Transfer::Copy, &sources, &dest, t.clone()) } else { rf_win::fileops::transfer_tracked(Transfer::Copy, &sources, &dest, t.clone()) };
+        out.copies.extend(std::mem::take(&mut *t.results.lock().unwrap()));
+        match r {
+            Err(e) => out.errors.push(e.to_string()),
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+        }
+    }
+    Ok(true)
+}
+
+/// The job's row says what was done; the steps left alone are listed.
+fn finish(id: u64, out: &Outcome, cx: &mut App) {
+    let mut parts = Vec::new();
+    if !out.copies.is_empty() {
+        parts.push(crate::organizer::plural(out.copies.len(), t!("1 öğe kopyalandı"), t!("{n} öğe kopyalandı")));
+    }
+    if !out.recycled.is_empty() {
+        parts.push(crate::organizer::plural(out.recycled.len(), t!("1 öğe Geri Dönüşüm Kutusu'na gitti"), t!("{n} öğe Geri Dönüşüm Kutusu'na gitti")));
+    }
+    if !out.skipped.is_empty() {
+        parts.push(crate::organizer::plural(out.skipped.len(), t!("1 öğe atlandı"), t!("{n} öğe atlandı")));
+    }
+    if parts.is_empty() {
+        parts.push(t!("Hiçbir şey değişmedi").to_string());
+    }
+    crate::status_center::set_result(cx, id, Some(parts.join(" · ")), None);
+    if out.skipped.is_empty() {
+        return;
+    }
+    let mut text = out.skipped.iter().take(12).map(|(p, why)| format!("{}: {why}", p.display())).collect::<Vec<_>>().join("\n");
+    if out.skipped.len() > 12 {
+        text.push_str(&format!("\n+{}", out.skipped.len() - 12));
+    }
+    if let Some(w) = cx.active_window() {
+        let _ = w.update(cx, |_, window, cx| {
+            crate::prompt::show(t!("Bazı öğeler atlandı"), Some(text), None, vec![crate::prompt::Button::new(t!("Tamam"), crate::prompt::Kind::Primary, |_, _, _| Ok(()))], window, cx);
+        });
+    }
+}
+
+/// Undo of a run: its copies go to the Recycle Bin, then what it sent there comes back. In that order: a replaced item's place
+/// has to be free again first.
+pub fn undo(copies: Vec<(PathBuf, PathBuf)>, recycled: Vec<(PathBuf, PathBuf)>, cx: &mut App) {
+    let made: Vec<PathBuf> = copies.into_iter().map(|(_, made)| made).collect();
+    crate::workspace::release_paths(&made, cx);
+    let fast_bin = cx.global::<crate::settings::Settings>().fast_recycle;
+    let touched: Arc<Mutex<Touched>> = Arc::default();
+    let noted = touched.clone();
+    crate::status_center::start_with(
+        cx,
+        t!("Geri alınıyor: eşitleme").to_string(),
+        move |t| {
+            let mut all = made.clone();
+            all.extend(recycled.iter().map(|(orig, _)| orig.clone()));
+            *noted.lock().unwrap() = Touched::by_delete(&all, Mapped::new(rf_win::drives::mapped_drives()), rf_win::localized::is_network);
+            if !made.is_empty() {
+                rf_win::preview_host::release_paths(&made, Duration::from_secs(2));
+                let rest = if fast_bin { rf_win::fastrecycle::recycle(&made, &t) } else { made.clone() };
+                if !rest.is_empty() && !rf_win::fileops::delete_tracked(&rest, false, t.clone())? {
+                    return Ok(false);
+                }
+            }
+            let cancel = t.cancel.clone();
+            let r = rf_win::recycle::restore_moved(&recycled, &|| cancel.load(Ordering::Relaxed));
+            // an item whose old place is taken goes to the shell's restore, which asks what to do
+            if !r.taken.is_empty() {
+                let wanted: Vec<String> = r.taken.iter().map(|(_, bin)| bin.to_string_lossy().to_lowercase()).collect();
+                let items: Vec<_> = rf_win::recycle::list()?.into_iter().filter(|it| wanted.contains(&it.parsing_path.to_lowercase())).collect();
+                if !items.is_empty() {
+                    rf_win::recycle::restore(&items)?;
+                }
+            }
+            anyhow::ensure!(r.gone == 0, "{}", crate::organizer::plural(r.gone, t!("1 öğe Geri Dönüşüm Kutusu'nda bulunamadı"), t!("{n} öğe Geri Dönüşüm Kutusu'nda bulunamadı")));
+            Ok(true)
+        },
+        Some(Box::new(move |_, cx| {
+            crate::workspace::reread_touched(&std::mem::take(&mut *touched.lock().unwrap()), cx);
+            crate::workspace::reload_bins(cx);
+        })),
+    );
 }

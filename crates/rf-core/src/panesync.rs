@@ -126,7 +126,7 @@ pub struct Facts {
 }
 
 impl Facts {
-    fn of(n: &Node) -> Self {
+    pub fn of(n: &Node) -> Self {
         Facts { dir: n.dir, size: n.size, modified_ms: n.modified_ms }
     }
 }
@@ -164,6 +164,43 @@ impl Step {
             (_, false) => &self.right,
         }
     }
+
+    /// The item to copy and the place it goes to, `left` and `right` being the two folders (Recycle: the item that goes, twice).
+    pub fn paths(&self, left: &Path, right: &Path) -> (PathBuf, PathBuf) {
+        let (l, r) = (left.join(&self.left), right.join(&self.right));
+        match (self.op, self.to_right) {
+            (Op::Recycle, true) => (r.clone(), r),
+            (Op::Recycle, false) => (l.clone(), l),
+            (_, true) => (l, r),
+            (_, false) => (r, l),
+        }
+    }
+
+    /// Whether the step still does what the preview said, given the items as they are now (`None`: not there): the item to copy is
+    /// there and of the same kind, and the target is as the plan found it: nothing for a copy, the same file (size and time) or
+    /// still a folder for the rest. Something changed since the preview is left alone rather than overwritten or recycled.
+    pub fn still_holds(&self, source: Option<Facts>, target: Option<Facts>) -> bool {
+        let source_ok = self.op == Op::Recycle || source.is_some_and(|s| s.dir == self.dir);
+        let target_ok = match (self.target, target) {
+            (None, None) => true,
+            (Some(was), Some(now)) => was.dir == now.dir && (was.dir || (was.size == now.size && was.modified_ms == now.modified_ms)),
+            _ => false,
+        };
+        source_ok && target_ok
+    }
+}
+
+/// The copies of `steps` by the folder they go into: (that folder, the items copied into it), `left` and `right` being the two
+/// folders. One copy per folder lets the copy engine work on many files at once.
+pub fn copy_groups<'a>(steps: impl IntoIterator<Item = &'a Step>, left: &Path, right: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for s in steps.into_iter().filter(|s| s.op != Op::Recycle) {
+        let (from, to) = s.paths(left, right);
+        if let Some(dir) = to.parent() {
+            groups.entry(dir.to_path_buf()).or_default().push(from);
+        }
+    }
+    groups.into_iter().collect()
 }
 
 /// Why two items of the same name are left alone.
@@ -666,6 +703,44 @@ mod tests {
         assert_eq!(refusal(Path::new("C:/Data/Sub"), Path::new("C:/Data")), Some(Refusal::Nested));
         assert_eq!(refusal(Path::new("C:/Data"), Path::new("C:/Data2")), None);
         assert_eq!(refusal(Path::new("C:/Data/a"), Path::new("D:/Data/a")), None);
+    }
+
+    #[test]
+    fn a_step_knows_what_it_copies_where() {
+        let p = run(&sample(), opts(Mode::TwoWay));
+        let (l, r) = (Path::new("L"), Path::new("R"));
+        // a.txt: left to right; old.txt: right to left
+        assert_eq!(p.steps[0].paths(l, r), (PathBuf::from("L").join("a.txt"), PathBuf::from("R").join("a.txt")));
+        assert_eq!(p.steps[2].paths(l, r), (PathBuf::from("R").join("old.txt"), PathBuf::from("L").join("old.txt")));
+        let m = run(&sample(), opts(Mode::Mirror));
+        let x = m.steps.iter().find(|s| s.op == Op::Recycle && s.right.ends_with("x.txt")).unwrap();
+        assert_eq!(x.paths(l, r), (PathBuf::from("R").join("x.txt"), PathBuf::from("R").join("x.txt")));
+        let groups = copy_groups(&p.steps, l, r);
+        assert_eq!(
+            groups,
+            vec![
+                (PathBuf::from("L"), vec![PathBuf::from("R").join("old.txt"), PathBuf::from("R").join("x.txt")]),
+                (PathBuf::from("L").join("sub"), vec![PathBuf::from("R").join("sub").join("d.txt")]),
+                (PathBuf::from("R"), vec![PathBuf::from("L").join("a.txt"), PathBuf::from("L").join("b.txt")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_step_whose_items_changed_since_the_plan_no_longer_holds() {
+        let p = run(&sample(), opts(Mode::Mirror));
+        let replace = &p.steps[0];
+        let copy = &p.steps[1];
+        let src = Some(Facts { dir: false, size: 5, modified_ms: NEW });
+        let target_then = replace.target;
+        assert!(replace.still_holds(src, target_then));
+        assert!(!replace.still_holds(src, Some(Facts { dir: false, size: 4, modified_ms: NEW + 60_000 })), "the target was edited");
+        assert!(!replace.still_holds(src, None), "the target is gone");
+        assert!(!replace.still_holds(None, target_then), "the source is gone");
+        assert!(copy.still_holds(Some(Facts { dir: false, size: 3, modified_ms: OLD }), None));
+        assert!(!copy.still_holds(Some(Facts { dir: false, size: 3, modified_ms: OLD }), Some(Facts { dir: false, size: 1, modified_ms: OLD })), "the target has one now");
+        let recycle = p.steps.iter().find(|s| s.op == Op::Recycle).unwrap();
+        assert!(recycle.still_holds(None, recycle.target));
     }
 
     #[test]
