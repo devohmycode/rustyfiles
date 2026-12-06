@@ -2153,7 +2153,9 @@ impl Workspace {
             let tab = self.active_tab().read(cx);
             // (the upper one on the left; a selection of thousands is not walked for this)
             let two = if tab.selected.len() == 2 { tab.selection_shown_with_kind() } else { Vec::new() };
-            if let Some((left, right)) = look_pair(&two, |p| crate::archive_view::split_inside(p).is_some()) {
+            // or, with the panes compared, a file marked as not the same and its namesake in the other pane
+            let pair = look_pair(&two, |p| crate::archive_view::split_inside(p).is_some()).or_else(|| tab.compared_pair(cx));
+            if let Some((left, right)) = pair {
                 // the item under the cursor is one of the two: moving off it shows that next item alone, as before
                 *LOOK_FOLLOWED.lock().unwrap() = tab.preview_target().map(|(p, _)| p);
                 crate::look::ipc::send(crate::look::ipc::Msg::Compare(left, right), true);

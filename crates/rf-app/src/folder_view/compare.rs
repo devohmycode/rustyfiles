@@ -176,6 +176,28 @@ impl FolderView {
         marks.get(&self.entries.get(ei as usize)?.name)
     }
 
+    /// The files Space shows side by side in DirectLook: the file under the cursor, marked as not the same, and its namesake in
+    /// the other pane, the left (or top) pane's first. `None` for an item the other pane lacks, a folder on either side, or an
+    /// item without a mark (the same in both: Space previews it alone, as before).
+    pub(crate) fn compared_pair(&self, cx: &App) -> Option<(PathBuf, PathBuf)> {
+        let link = self.compare.as_ref()?;
+        let marks = self.compare_marks(cx)?;
+        let ei = self.cursor_entry()?;
+        if matches!(self.compare_mark_of(&marks, ei)?, Mark::Unique) {
+            return None;
+        }
+        let mine = self.entries.get(ei as usize)?;
+        let other = link.other.upgrade()?;
+        let other = other.read(cx);
+        let key = panecompare::name_key(&mine.name);
+        let theirs = other.entries.iter().find(|e| panecompare::name_key(&e.name) == key)?;
+        if mine.is_dir() || theirs.is_dir() {
+            return None;
+        }
+        let (here, there) = (self.path_of(ei)?, other.compared_folder()?.join(&*theirs.name));
+        Some(if link.left { (here, there) } else { (there, here) })
+    }
+
     /// Selects what is worth copying to the other pane (missing there, newer here, or not the same), as Total Commander's compare
     /// does: Shift+F5 then copies it over. Nothing changes while a listing is still being read.
     pub(crate) fn select_compare_differences(&mut self, cx: &mut Context<Self>) {
