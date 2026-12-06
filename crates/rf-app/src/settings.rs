@@ -801,6 +801,8 @@ pub struct Settings {
     pub pinned: Option<Vec<PathBuf>>,
     /// Folder aliases: `@name` in the address box (Files' folder aliases).
     pub folder_aliases: std::collections::BTreeMap<String, PathBuf>,
+    /// Smart folders: searches kept under a name, in the sidebar (`rf_core::smartfolder`). None until one is saved.
+    pub smart_folders: Vec<rf_core::smartfolder::SmartFolder>,
     /// The drives that are not listed (the sidebar, the Home page, the address bar's list of drives), as letters ("V"). A drive
     /// Explorer hides by its own policy is hidden too, without being named here (`rf_win::drives::visible_drives`).
     pub hidden_drives: Vec<String>,
@@ -1490,6 +1492,7 @@ impl Default for Settings {
             saved_sessions: Vec::new(),
             pinned: None,
             folder_aliases: Default::default(),
+            smart_folders: Vec::new(),
             hidden_drives: Vec::new(),
             hidden_places: Vec::new(),
             accent_color: String::new(),

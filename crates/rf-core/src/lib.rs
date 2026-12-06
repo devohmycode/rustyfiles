@@ -18,6 +18,8 @@ pub mod recycle_bin;
 pub mod propcols;
 pub mod rename;
 pub mod shelf;
+// a search kept under a name, in the sidebar
+pub mod smartfolder;
 pub mod sort;
 pub mod sortkeys;
 pub mod dcjpeg;

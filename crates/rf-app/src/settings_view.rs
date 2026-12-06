@@ -2477,6 +2477,11 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                     let on = shown("tags");
                     move |_, cx| settings::update(cx, |s| show_section(s, "tags", !on))
                 })),
+                // (shown once a search is saved as one: rf_core::smartfolder)
+                sub(&pp, t!("Akıllı klasörler"), Some(t!("Arama kutusundaki arama, kayıtlı bir adla burada durur ve her açılışta yeniden aranır")), switch("sb-smart", &pp, shown("smart"), {
+                    let on = shown("smart");
+                    move |_, cx| settings::update(cx, |s| show_section(s, "smart", !on))
+                })),
                 // (discussion 720)
                 sub(&pp, t!("Geri Dönüşüm Kutusu"), None, switch("sb-recycle-shown", &pp, shown("recycle"), {
                     let on = shown("recycle");

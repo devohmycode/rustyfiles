@@ -928,6 +928,9 @@ pub(crate) fn tab_terminal_dir(loc: &Location) -> Option<PathBuf> {
         .then(|| p.clone())
 }
 
+/// How often the tab in front is looked at for a smart folder to search again (see `refresh_smart_folder`).
+const SMART_FOLDER_EVERY: std::time::Duration = std::time::Duration::from_secs(4);
+
 impl Workspace {
     pub fn new(
         start: Option<Location>,
@@ -1049,6 +1052,18 @@ impl Workspace {
                 }
             }
         }));
+
+        // A smart folder that is open is searched again when the name index changes under its folder (looked at every few seconds,
+        // for the tab in front only: the others are searched again when they come to the front).
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SMART_FOLDER_EVERY).await;
+                if this.update(cx, |ws, cx| ws.refresh_smart_folder(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Repaint the status-bar renderer badge when the hybrid renderer switches devices.
         cx.spawn(async move |this, cx| {
@@ -3403,6 +3418,96 @@ impl Workspace {
         crate::fluent_menu::show_context(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
+    /// The search chip's "Akıllı klasör olarak kaydet": this tab's search, kept under a name in the sidebar.
+    fn keep_smart_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Location::Search { root, query } = self.active_tab().read(cx).location().clone() else { return };
+        let name = rf_core::smartfolder::suggested_name(&query);
+        self.smart_folder_name(None, rf_core::smartfolder::SmartFolder { name, root, query }, window, cx);
+    }
+
+    /// Asks for the name of a smart folder: a new one (`at` is `None`) or the one at `at`, renamed.
+    fn smart_folder_name(&mut self, at: Option<usize>, folder: rf_core::smartfolder::SmartFolder, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Button, Kind};
+        use rf_core::smartfolder::{BadName, check_name};
+        let place = if folder.root.as_os_str().is_empty() { t!("Dizindeki tüm sürücüler").to_string() } else { folder.root.display().to_string() };
+        let message = format!("{}  ·  {place}", folder.query);
+        let initial = folder.name.clone();
+        let save = Button::new(t!("Kaydet"), Kind::Primary, move |text, _, cx| {
+            let list = cx.global::<crate::settings::Settings>().smart_folders.clone();
+            let name = match check_name(&list, &text.unwrap_or_default(), at) {
+                Ok(n) => n,
+                Err(BadName::Empty) => return Err(t!("Ad boş olamaz").to_string()),
+                Err(BadName::Taken) => return Err(t!("Bu adda bir akıllı klasör zaten var").to_string()),
+            };
+            let f = rf_core::smartfolder::SmartFolder { name, ..folder.clone() };
+            crate::settings::update(cx, move |s| match at.and_then(|i| s.smart_folders.get_mut(i)) {
+                Some(old) => *old = f,
+                None => s.smart_folders.push(f),
+            });
+            Ok(())
+        });
+        let title = if at.is_some() { t!("Akıllı klasörü yeniden adlandır") } else { t!("Akıllı klasör olarak kaydet") };
+        crate::prompt::show(title.to_string(), Some(message), Some((initial, t!("ad").to_string())), vec![save, Button::cancel()], window, cx);
+    }
+
+    /// Right-click on a smart folder in the sidebar.
+    fn smart_menu(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let list = cx.global::<crate::settings::Settings>().smart_folders.clone();
+        let Some(at) = rf_core::smartfolder::find(&list, &loc) else { return };
+        let folder = list[at].clone();
+        let me = cx.entity().downgrade();
+        let items = vec![
+            Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), {
+                let (me, loc) = (me.clone(), loc.clone());
+                move |w: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.navigate(loc.clone(), w, cx));
+                }
+            }),
+            Item::action(t!("Yeni sekmede aç"), MenuIcon::Lucide(L::SquarePlus), {
+                let (me, loc) = (me.clone(), loc.clone());
+                move |w: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| {
+                        let keep = ws.active;
+                        ws.open_tab(loc.clone(), w, cx);
+                        if !cx.global::<crate::settings::Settings>().focus_new_tab {
+                            ws.activate(keep, w, cx);
+                        }
+                    });
+                }
+            }),
+            Item::Separator,
+            Item::action(t!("Yeniden adlandır"), MenuIcon::Lucide(L::Pencil), {
+                let me = me.clone();
+                move |w: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |ws, cx| ws.smart_folder_name(Some(at), folder.clone(), w, cx));
+                }
+            }),
+            Item::action(t!("Kenar çubuğundan kaldır"), MenuIcon::Lucide(L::Trash), move |_, cx: &mut App| {
+                let loc = loc.clone();
+                crate::settings::update(cx, move |s| s.smart_folders.retain(|f| !f.is(&loc)));
+            }),
+        ];
+        crate::fluent_menu::show_context(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
+    /// The tab in front shows a smart folder and the name index changed under its folder since it was searched: it is searched again,
+    /// in place (the list is swapped when the new one is complete; the selection stays).
+    fn refresh_smart_folder(&mut self, cx: &mut Context<Self>) {
+        let tab = self.active_tab().clone();
+        let (loc, seen) = {
+            let v = tab.read(cx);
+            (v.location().clone(), v.index_seen)
+        };
+        let Location::Search { root, .. } = &loc else { return };
+        if rf_core::smartfolder::find(&cx.global::<crate::settings::Settings>().smart_folders, &loc).is_none() {
+            return;
+        }
+        if rf_win::indexer::changed_under(root, seen).is_some() {
+            tab.update(cx, |v, cx| v.search_again(cx));
+        }
+    }
+
     /// Right-click on a sidebar folder/drive: the Explorer menu (eject, properties, format…)
     /// plus open in new tab/window and pin/unpin.
     fn sidebar_menu(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -3938,6 +4043,9 @@ impl Workspace {
             self.render_breadcrumb(&loc, p, cx).into_any_element()
         };
         let focused = self.editing_address || searching;
+        // a search that is not a smart folder yet can be kept as one
+        let can_keep = matches!(loc, Location::Search { .. })
+            && rf_core::smartfolder::find(&cx.global::<crate::settings::Settings>().smart_folders, &loc).is_none();
         let chip = active_query.filter(|_| !searching).map(|q| {
             h_flex()
                 .id("search-chip")
@@ -3953,6 +4061,23 @@ impl Workspace {
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Aramayı düzenle")).build(w, cx))
                 .child(Icon::new(L::Search).size(px(12.)).text_color(p.accent))
                 .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(q))
+                .when(can_keep, |d| {
+                    d.child(
+                        div()
+                            .id("search-chip-keep")
+                            .size(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme::RADIUS_SM)
+                            .hover(|s| s.bg(p.hover))
+                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Akıllı klasör olarak kaydet")).build(w, cx))
+                            .child(Icon::new(L::FolderSearch).size(px(12.)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| this.keep_smart_folder(window, cx))),
+                    )
+                })
                 .child(
                     div()
                         .id("search-chip-x")
@@ -5012,12 +5137,23 @@ impl Workspace {
                     this.places.update(cx, |places, cx| places.set_recycle_icon_hovered(*hovered, cx));
                 }))
             })
-            .when_some(target3.path().map(Path::to_path_buf), |d, path| {
+            .when_some(target3.path().filter(|_| !matches!(target3, Location::Search { .. })).map(Path::to_path_buf), |d, path| {
                 d.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.sidebar_menu(path.clone(), window, cx);
+                    }),
+                )
+            })
+            // (a search in the sidebar is a smart folder)
+            .when(matches!(target3, Location::Search { .. }), |d| {
+                let loc = target3.clone();
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.smart_menu(loc.clone(), window, cx);
                     }),
                 )
             })
@@ -5514,6 +5650,16 @@ impl Workspace {
                 cx,
                 &[],
             ));
+        }
+        // the smart folders (searches kept under a name), once one is saved
+        let smart = if shown("smart") && places_loaded { cx.global::<crate::settings::Settings>().smart_folders.clone() } else { Vec::new() };
+        if !smart.is_empty() {
+            col = col.child(header(t!("Akıllı klasörler")));
+        }
+        for (i, f) in smart.into_iter().enumerate() {
+            let loc = f.location();
+            let active = cur == loc;
+            col = col.child(self.sidebar_item(("sb-smart", i).into(), L::FolderSearch, p.accent, f.name, loc, active, false, None, p, cx, &[]));
         }
         col = col.child(div().h_2().when(explorer_look, |d| d.flex_shrink_0()));
         // HyperDownload's page, when the add-on is installed (above the Recycle Bin)

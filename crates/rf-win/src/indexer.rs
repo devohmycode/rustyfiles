@@ -10,7 +10,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -185,6 +186,51 @@ struct Service {
 
 static SERVICE: OnceLock<Mutex<Option<Service>>> = OnceLock::new();
 
+/// Counts the changes of the indexes (folders listed again, a root walked or caught up again): an open smart folder searches again
+/// when one of them is under its folder ([`changed_under`]).
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// The last changes: their count, the folder, and whether all of it changed (a root walked again) or only its own listing.
+static RECENT: Mutex<VecDeque<(u64, PathBuf, bool)>> = Mutex::new(VecDeque::new());
+const RECENT_MAX: usize = 1024;
+
+fn changed(dirs: &[PathBuf], whole: bool) {
+    let mut recent = RECENT.lock();
+    let n = CHANGES.fetch_add(1, Ordering::Relaxed) + 1;
+    for d in dirs {
+        if recent.len() == RECENT_MAX {
+            recent.pop_front();
+        }
+        recent.push_back((n, d.clone(), whole));
+    }
+}
+
+/// The count of index changes so far, for [`changed_under`].
+pub fn changes() -> u64 {
+    CHANGES.load(Ordering::Relaxed)
+}
+
+/// Whether what a search under `under` (empty: every drive) finds may have changed since change number `since`: some folder in it
+/// was listed again (a change only above it does not count), or a root holding it was walked again. When it may have, the number to
+/// ask about next time. A `since` older than the changes remembered counts as changed.
+pub fn changed_under(under: &Path, since: u64) -> Option<u64> {
+    let recent = RECENT.lock();
+    let now = CHANGES.load(Ordering::Relaxed);
+    if now == since {
+        return None;
+    }
+    let forgotten = recent.front().is_none_or(|(n, ..)| *n > since + 1);
+    let any = under.as_os_str().is_empty();
+    let hit = forgotten || recent.iter().any(|(n, d, whole)| *n > since && (any || inside(d, under) || (*whole && inside(under, d))));
+    hit.then_some(now)
+}
+
+/// `a` is `b` or a folder inside it (letters in either case, as Windows names them).
+fn inside(a: &Path, b: &Path) -> bool {
+    let low = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let (a, b) = (low(a), low(b));
+    a == b || a.strip_prefix(&b).is_some_and(|rest| rest.starts_with(['\\', '/']))
+}
+
 fn service() -> &'static Mutex<Option<Service>> {
     SERVICE.get_or_init(|| Mutex::new(None))
 }
@@ -299,6 +345,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         Some(Ok(n)) => {
             log::info!("indexer: {} caught up from the change journal in {:.2} s, {n} folders listed again", slot.root.display(), t.elapsed().as_secs_f32());
             slot.changed_since_save.store(true, Ordering::Relaxed);
+            changed(std::slice::from_ref(&slot.root), true);
             save(&slot);
             follow(slot, &cancel);
             return;
@@ -325,6 +372,7 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         *slot.index.write() = Some(fresh);
         slot.state.store(State::Ready as u8, Ordering::Relaxed);
         slot.changed_since_save.store(true, Ordering::Relaxed);
+        changed(std::slice::from_ref(&slot.root), true);
         save(&slot);
     }
     follow(slot, &cancel);
@@ -378,6 +426,7 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
                         if !c2.load(Ordering::Relaxed) && !fresh.is_empty() && s2.hold.lock().released.is_none() {
                             *s2.index.write() = Some(fresh);
                             s2.changed_since_save.store(true, Ordering::Relaxed);
+                            changed(std::slice::from_ref(&s2.root), true);
                             save(&s2);
                         }
                     }
@@ -390,6 +439,7 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
         if !dirs.is_empty() {
             crate::nameindex::refresh_locked(&slot.index, &dirs, cancel);
             slot.changed_since_save.store(true, Ordering::Relaxed);
+            changed(&dirs, false);
         }
         if let Some(next) = seen {
             if let Some(ix) = slot.index.write().as_mut() {
@@ -409,6 +459,7 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
                     log::info!("indexer: {} re-walked, {} entries", s2.root.display(), fresh.live());
                     *s2.index.write() = Some(fresh);
                     s2.changed_since_save.store(true, Ordering::Relaxed);
+                    changed(std::slice::from_ref(&s2.root), true);
                     save(&s2);
                 }
                 s2.rescanning.store(false, Ordering::Relaxed);
@@ -558,6 +609,7 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
             Ok(_) => {
                 unreadable = 0;
                 slot.changed_since_save.store(true, Ordering::Relaxed);
+                changed(std::slice::from_ref(&slot.root), true);
             }
             Err(crate::usn::Gap::Unreadable) if unreadable < 10 => unreadable += 1,
             Err(e) => {
@@ -572,6 +624,7 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
                 }
                 *slot.index.write() = Some(fresh);
                 slot.changed_since_save.store(true, Ordering::Relaxed);
+                changed(std::slice::from_ref(&slot.root), true);
                 unreadable = 0;
             }
         }
@@ -588,6 +641,27 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_counts_for_the_searches_of_the_folders_above_it_and_a_new_walk_for_those_below() {
+        assert!(inside(Path::new(r"D:\Docs\2026"), Path::new(r"d:\docs")));
+        assert!(inside(Path::new(r"D:\Docs"), Path::new(r"D:\Docs\")));
+        assert!(!inside(Path::new(r"D:\Docs2"), Path::new(r"D:\Docs")));
+        assert!(!inside(Path::new(r"D:\"), Path::new(r"D:\Docs")));
+        // (the counter is shared by the whole test run: only what is after this test's own changes is asked about)
+        let before = changes();
+        changed(&[PathBuf::from(r"Q:\Projets\rf\src")], false);
+        let mid = changes();
+        assert!(changed_under(Path::new(r"Q:\Projets"), before).is_some(), "a folder inside the search's folder");
+        assert!(changed_under(Path::new(""), before).is_some(), "a search of every drive");
+        assert_eq!(changed_under(Path::new(r"Q:\Projets\rf\src\deep"), mid), None, "nothing after `mid`");
+        changed(&[PathBuf::from(r"Q:\")], false);
+        let after = changes();
+        // only Q:\'s own listing changed: a search inside one of its folders finds the same
+        assert_eq!(changed_under(Path::new(r"Q:\Projets"), mid), None);
+        changed(&[PathBuf::from(r"Q:\")], true);
+        assert!(changed_under(Path::new(r"Q:\Projets"), after).is_some(), "the root walked again: everything under it");
+    }
 
     fn plain_slot(root: &Path, dir: &Path) -> Arc<Slot> {
         Arc::new(Slot {

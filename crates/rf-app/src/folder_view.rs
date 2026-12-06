@@ -944,6 +944,11 @@ pub struct FolderView {
     load_serial: u64,
     /// Entries of an in-flight background refresh (swapped in atomically when complete).
     soft_pending: Option<Vec<Entry>>,
+    /// A search read again in place (a smart folder): the parent folder of each entry of `soft_pending`.
+    soft_parents: Vec<Arc<std::path::Path>>,
+    /// The name index's change count when this search started (`rf_win::indexer::changes`): a smart folder is searched again when the
+    /// index changed under its folder since.
+    pub(crate) index_seen: u64,
     /// When Space opened Quick Look (a long press closes it again on release).
     space_hold: Option<Instant>,
     /// When the current soft reload (watcher) started (for the live trace).
@@ -1217,6 +1222,8 @@ impl FolderView {
             first_click: None,
             load_serial: 0,
             soft_pending: None,
+            soft_parents: Vec::new(),
+            index_seen: 0,
             space_hold: None,
             soft_started: Instant::now(),
             _watch: None,
@@ -1980,6 +1987,15 @@ impl FolderView {
 
     /// Re-lists the current folder in the background and swaps the result in, keeping
     /// selection and scroll position (used by the folder watcher and after file operations).
+    /// A smart folder whose files changed: its search runs again and the new list replaces the old one when it is complete, as a
+    /// folder's does after a change (no "searching" in between; the selection stays where its files still are).
+    pub(crate) fn search_again(&mut self, cx: &mut Context<Self>) {
+        if self.loading || self.soft_pending.is_some() || !matches!(self.location(), Location::Search { .. }) {
+            return;
+        }
+        self.load_inner(true, cx);
+    }
+
     pub fn soft_reload(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.location().path().is_none() || self.is_search() {
             return;
@@ -2189,6 +2205,7 @@ impl FolderView {
         }
         if soft {
             self.soft_pending = Some(Vec::new());
+            self.soft_parents.clear();
             self.soft_started = Instant::now();
         } else {
             self.soft_pending = None;
@@ -2373,6 +2390,9 @@ impl FolderView {
             }));
             cx.notify();
             return;
+        }
+        if matches!(self.location(), Location::Search { .. }) {
+            self.index_seen = rf_win::indexer::changes();
         }
         // (a search with no folder, started on Home, has no path but is searched all the same: issue 377)
         let path = match self.location() {
@@ -2857,7 +2877,14 @@ impl FolderView {
                         p.extend(b)
                     }
                 }
-                Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) => {}
+                // (a search read again in place: what it finds is kept with its folders until it is complete)
+                Msg::Hits(es, ps) => {
+                    if let Some(p) = self.soft_pending.as_mut() {
+                        p.extend(es);
+                        self.soft_parents.extend(ps);
+                    }
+                }
+                Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::Stage(_) => {}
                 Msg::Done(Err(e)) if e.contains("bulunamadı") => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
@@ -2873,6 +2900,9 @@ impl FolderView {
             return;
         }
         let Some(new_entries) = self.soft_pending.take() else { return };
+        if matches!(self.location(), Location::Search { .. }) {
+            self.parents = std::mem::take(&mut self.soft_parents);
+        }
         self.swap_in(new_entries, view, None, cx);
     }
 
