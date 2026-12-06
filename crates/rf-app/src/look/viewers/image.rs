@@ -2,6 +2,10 @@
 //! tekerlekle %10 yakınlaştırma (sığdır ve %100'de yapışır), sürükle-kaydır, çift tık sığdır,
 //! düzey göstergesi, saydamlıkta damalı zemin, animasyon, EXIF katmanı, kopyala, PNG kaydet,
 //! renkleri ters çevir, koyu/açık zemin.
+//!
+//! The picture's text ("Metni seç", "Metni kopyala"): read by Windows' own OCR engine on this PC, never sent anywhere. While "Metni seç"
+//! is on, the words are outlined, a drag that starts on a word selects up to the word under the pointer (a drag elsewhere still moves
+//! the picture), a double click selects a line, Ctrl+A all of it and Ctrl+C copies.
 
 use std::cell::Cell;
 use std::fs;
@@ -14,6 +18,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_win::look::decode::DecodedSource;
+use rf_win::ocr::{At, OcrError, Text};
 use rf_win::thumbs::Bgra;
 
 use super::zoom;
@@ -86,6 +91,8 @@ impl Viewer for ImageViewer {
         };
         vec![
             item(t!("Panoya kopyala"), |v, _, cx| v.copy(cx)),
+            item(t!("Metni seç"), |v, _, cx| v.toggle_text(cx)),
+            item(t!("Metni kopyala"), |v, _, cx| v.copy_text(cx)),
             item(t!("PNG olarak kaydet…"), |v, _, cx| v.save_png(cx)),
             item(t!("Renkleri ters çevir"), |v, _, cx| v.toggle_invert(cx)),
             item(t!("EXIF bilgisi"), |v, _, cx| {
@@ -102,6 +109,18 @@ impl Viewer for ImageViewer {
                 cx.notify();
             }),
         ]
+    }
+    /// Ctrl+C copies the selected words and Ctrl+A selects them all while "Metni seç" is on; otherwise the keys are not ours.
+    fn on_key(&mut self, key: &str, mods: &Modifiers, _window: &mut Window, cx: &mut App) -> bool {
+        let Some(v) = self.view.clone() else { return false };
+        if !mods.control || mods.alt || mods.shift || mods.platform {
+            return false;
+        }
+        match key {
+            "c" => v.update(cx, |v, cx| v.copy_selection(cx)),
+            "a" => v.update(cx, |v, cx| v.select_all_text(cx)),
+            _ => false,
+        }
     }
     fn cleanup(&mut self) {
         if let Some(active) = self.active.take() {
@@ -127,6 +146,101 @@ enum State {
 enum ImageAction {
     Copy,
     SavePng,
+    SelectText,
+    CopyText,
+}
+
+/// What OCR made of the picture.
+#[derive(Default)]
+enum TextState {
+    #[default]
+    NotRead,
+    Reading,
+    Read(Arc<Text>),
+    NoLanguage,
+    Failed,
+}
+
+/// The picture's text, read when it is first asked for ("Metni seç", "Metni kopyala").
+#[derive(Default)]
+struct TextLayer {
+    /// "Metni seç": the words are outlined and a drag that starts on one selects.
+    on: bool,
+    state: TextState,
+    /// The word the drag started on and the one it is at now.
+    selection: Option<(At, At)>,
+    selecting: bool,
+    /// "Metni kopyala" was pressed before the text was read: it is copied once read.
+    copy_when_read: bool,
+    /// A short message ("Metin panoya kopyalandı", or why nothing was copied) stays until then.
+    message_until: Option<Instant>,
+    /// That message is a copy (not why nothing was copied).
+    message_copied: bool,
+    /// Bumped when the picture changes: a reading of the old one is dropped.
+    generation: u64,
+    task: Option<Task<()>>,
+    message_task: Option<Task<()>>,
+}
+
+/// The line at the bottom of the picture while the text is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chip {
+    Reading,
+    /// How to select (the text is read and "Metni seç" is on).
+    Hint,
+    NoText,
+    NoLanguage,
+    Failed,
+    Copied,
+}
+
+/// Which line to show: `on` is "Metni seç", `message` a copy's answer still on screen, `copied` whether that answer was a copy.
+fn chip(on: bool, waiting_to_copy: bool, message: bool, copied: bool, state: &TextState) -> Option<Chip> {
+    if message && copied {
+        return Some(Chip::Copied);
+    }
+    if !(on || waiting_to_copy || message) {
+        return None;
+    }
+    match state {
+        TextState::NotRead | TextState::Reading => Some(Chip::Reading),
+        TextState::Read(t) if t.is_empty() => Some(Chip::NoText),
+        TextState::Read(_) => on.then_some(Chip::Hint),
+        TextState::NoLanguage => Some(Chip::NoLanguage),
+        TextState::Failed => Some(Chip::Failed),
+    }
+}
+
+fn chip_text(c: Chip) -> &'static str {
+    match c {
+        Chip::Reading => t!("Metin okunuyor…"),
+        Chip::Hint => t!("Seçmek için kelimelerin üzerinde sürükleyin · Ctrl+C kopyalar"),
+        Chip::NoText => t!("Bu resimde metin bulunamadı"),
+        Chip::NoLanguage => t!("Windows'ta OCR dili yüklü değil"),
+        Chip::Failed => t!("Metin okunamadı"),
+        Chip::Copied => t!("Metin panoya kopyalandı"),
+    }
+}
+
+/// The boxes over the words of the picture shown at `origin` and `zoom`; the selected ones filled.
+fn word_boxes(text: &Text, selection: Option<(At, At)>, origin: (f32, f32), zoom: f32) -> Vec<AnyElement> {
+    let (fill, mark, edge) = (hsla(0.58, 0.9, 0.55, 0.38), hsla(0.58, 0.9, 0.55, 0.08), hsla(0.58, 0.9, 0.55, 0.45));
+    text.words()
+        .map(|(at, w)| {
+            let on = selection.is_some_and(|(a, b)| Text::is_between(at, a, b));
+            div()
+                .absolute()
+                .left(px(origin.0 + w.x * zoom - 1.0))
+                .top(px(origin.1 + w.y * zoom - 1.0))
+                .w(px(w.w * zoom + 2.0))
+                .h(px(w.h * zoom + 2.0))
+                .rounded(px(2.))
+                .cursor_text()
+                .when(on, |d| d.bg(fill))
+                .when(!on, |d| d.bg(mark).border_1().border_color(edge))
+                .into_any_element()
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -196,6 +310,7 @@ pub struct ImageView {
     show_exif: bool,
     raw_detail: Option<Task<()>>,
     pending_actions: PendingActions,
+    text: TextLayer,
     _tasks: Vec<Task<()>>,
 }
 
@@ -316,6 +431,7 @@ impl ImageView {
             show_exif: false,
             raw_detail: None,
             pending_actions: PendingActions::default(),
+            text: TextLayer::default(),
             _tasks: Vec::new(),
         };
         // pencere kapanınca ya da başka dosyaya geçilince GPU dokuları bırakılır
@@ -406,6 +522,7 @@ impl ImageView {
                     cx.drop_image(img, None);
                 }
                 self.frames_inverted = false;
+                self.forget_text(cx);
                 self.refresh_inversion(cx);
                 if let Some(t) = self.thumb.take() {
                     cx.drop_image(t, None);
@@ -482,6 +599,8 @@ impl ImageView {
             match action {
                 ImageAction::Copy => self.copy(cx),
                 ImageAction::SavePng => self.save_png(cx),
+                ImageAction::SelectText => self.toggle_text(cx),
+                ImageAction::CopyText => self.copy_text(cx),
             }
         }
     }
@@ -590,6 +709,148 @@ impl ImageView {
         .detach();
     }
 
+    /// "Metni seç": on (the text is read if it has not been) or off.
+    fn toggle_text(&mut self, cx: &mut Context<Self>) {
+        if self.wait_for_image(ImageAction::SelectText) {
+            return;
+        }
+        self.text.on = !self.text.on;
+        self.text.selection = None;
+        self.text.selecting = false;
+        if self.text.on {
+            self.read_text(cx);
+        }
+        cx.notify();
+    }
+
+    /// "Metni kopyala": the selected words while "Metni seç" is on and some are selected, else all of the text.
+    fn copy_text(&mut self, cx: &mut Context<Self>) {
+        if self.wait_for_image(ImageAction::CopyText) {
+            return;
+        }
+        match &self.text.state {
+            TextState::Read(t) => {
+                let s = match self.text.selection {
+                    Some((a, b)) if self.text.on => t.between(a, b),
+                    _ => t.all(),
+                };
+                self.put_text(s, cx);
+            }
+            TextState::Reading => self.text.copy_when_read = true,
+            _ => {
+                self.text.copy_when_read = true;
+                self.read_text(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+C: the selected words. Not handled when nothing is selected.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let TextState::Read(t) = &self.text.state else { return false };
+        let Some((a, b)) = self.text.selection.filter(|_| self.text.on) else { return false };
+        let s = t.between(a, b);
+        self.put_text(s, cx);
+        true
+    }
+
+    /// Ctrl+A while "Metni seç" is on.
+    fn select_all_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let TextState::Read(t) = &self.text.state else { return false };
+        if !self.text.on {
+            return false;
+        }
+        self.text.selection = t.bounds();
+        cx.notify();
+        true
+    }
+
+    /// The text goes to the clipboard and the line at the bottom says so for a moment. Nothing read: the line says that instead.
+    fn put_text(&mut self, s: String, cx: &mut Context<Self>) {
+        let copied = !s.is_empty();
+        if copied {
+            cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+        self.show_message(copied, cx);
+    }
+
+    fn show_message(&mut self, copied: bool, cx: &mut Context<Self>) {
+        const SHOWN: Duration = Duration::from_millis(1800);
+        self.text.message_until = Some(Instant::now() + SHOWN);
+        self.text.message_copied = copied;
+        // (repainted when its time is over, so that it goes)
+        self.text.message_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHOWN + Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
+    }
+
+    /// Reads the text of the frame on screen, off the UI thread (tens to hundreds of milliseconds).
+    fn read_text(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.text.state, TextState::Reading | TextState::Read(_)) {
+            return;
+        }
+        let Some(frame) = self.frames.get(self.frame.min(self.frames.len().saturating_sub(1))).cloned() else { return };
+        self.text.generation = self.text.generation.wrapping_add(1);
+        let generation = self.text.generation;
+        self.text.state = TextState::Reading;
+        let work = cx.background_spawn(async move {
+            let pixels = pixels_of(&frame).ok_or_else(|| OcrError::Failed("the picture has no pixels".into()))?;
+            rf_win::ocr::recognize(&pixels)
+        });
+        self.text.task = Some(cx.spawn(async move |this, cx| {
+            let read = work.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.active.get() || v.text.generation != generation {
+                    return;
+                }
+                v.text.state = match read {
+                    Ok(t) => TextState::Read(Arc::new(t)),
+                    Err(OcrError::NoLanguage) => TextState::NoLanguage,
+                    Err(e) => {
+                        log::warn!("look image {}: {e}", v.path.display());
+                        TextState::Failed
+                    }
+                };
+                if v.text.copy_when_read {
+                    v.text.copy_when_read = false;
+                    match &v.text.state {
+                        TextState::Read(t) => {
+                            let s = t.all();
+                            v.put_text(s, cx);
+                        }
+                        _ => v.show_message(false, cx),
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The picture was replaced: what was read of the old one goes (and is read again when "Metni seç" is on).
+    fn forget_text(&mut self, cx: &mut Context<Self>) {
+        self.text.generation = self.text.generation.wrapping_add(1);
+        self.text.task = None;
+        self.text.state = TextState::NotRead;
+        self.text.selection = None;
+        self.text.selecting = false;
+        if self.text.on || self.text.copy_when_read {
+            self.read_text(cx);
+        }
+    }
+
+    /// The word at a point of the window while "Metni seç" is on: the one under it, or with `nearest` the nearest one.
+    fn word_at(&self, pos: (f32, f32), area: (f32, f32), nearest: bool) -> Option<At> {
+        let TextState::Read(t) = &self.text.state else { return None };
+        if !self.text.on {
+            return None;
+        }
+        let (z, ..) = self.layout(area)?;
+        let (x, y) = ((pos.0 - self.offset.0) / z, (pos.1 - self.offset.1) / z);
+        if nearest { t.nearest(x, y) } else { t.word_under(x, y, 4.0 / z) }
+    }
+
     fn show_label(&mut self, cx: &mut Context<Self>) {
         self.label_until = Some(Instant::now() + Duration::from_millis(900));
         self.label_task = Some(cx.spawn(async move |this, cx| {
@@ -650,7 +911,22 @@ impl Render for ImageView {
                 v.show_label(cx);
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, window, cx| {
+                let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                if let Some(at) = v.word_at(pos, area_of(window), false) {
+                    // on a word: a selection starts (a double click takes its line) instead of a move
+                    let line_end = match &v.text.state {
+                        TextState::Read(t) => t.lines.get(at.0).map_or(0, |l| l.len().saturating_sub(1)),
+                        _ => 0,
+                    };
+                    v.text.selection = Some(if ev.click_count >= 2 { ((at.0, 0), (at.0, line_end)) } else { (at, at) });
+                    v.text.selecting = ev.click_count < 2;
+                    cx.notify();
+                    return;
+                }
+                if v.text.selection.take().is_some() {
+                    cx.notify();
+                }
                 if ev.click_count == 2 {
                     v.zoom = None;
                     v.show_label(cx);
@@ -659,8 +935,25 @@ impl Render for ImageView {
                 }
                 v.drag = Some(((f32::from(ev.position.x), f32::from(ev.position.y)), v.offset));
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| v.drag = None))
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _: &MouseUpEvent, _, _| {
+                v.drag = None;
+                v.text.selecting = false;
+            }))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, window, cx| {
+                if v.text.selecting {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        v.text.selecting = false;
+                        return;
+                    }
+                    let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    if let (Some(at), Some((from, _))) = (v.word_at(pos, area_of(window), true), v.text.selection) {
+                        if v.text.selection != Some((from, at)) {
+                            v.text.selection = Some((from, at));
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 if let Some((start, from)) = v.drag {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         v.drag = None;
@@ -687,6 +980,9 @@ impl Render for ImageView {
                 );
             }
             root = root.child(gpui_kit::img(img_src).absolute().left(px(ox)).top(px(oy)).w(px(shown.0)).h(px(shown.1)).object_fit(ObjectFit::Fill));
+            if let (true, TextState::Read(t), Some((z, ..))) = (self.text.on, &self.text.state, layout) {
+                root = root.children(word_boxes(t, self.text.selection, (ox, oy), z));
+            }
         } else if let State::Failed(e) = &self.state {
             root = root.child(
                 v_flex()
@@ -703,6 +999,38 @@ impl Render for ImageView {
             root = root.child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     div().px_4().py_2().rounded(px(8.)).bg(hsla(0., 0., 0., 0.6)).text_color(white()).text_lg().child(l),
+                ),
+            );
+        }
+        let message = self.text.message_until.is_some_and(|t| Instant::now() < t);
+        if let Some(c) = chip(self.text.on, self.text.copy_when_read, message, self.text.message_copied, &self.text.state) {
+            root = root.child(
+                div().absolute().left_0().right_0().bottom(px(16.)).flex().justify_center().child(
+                    h_flex()
+                        .id("look-text-chip")
+                        .gap_2()
+                        .pl_3()
+                        .pr(px(if self.text.on { 4. } else { 12. }))
+                        .py_1()
+                        .rounded(px(8.))
+                        .bg(hsla(0., 0., 0., 0.7))
+                        .text_color(white())
+                        .text_sm()
+                        // (a press on the line is not the start of a move of the picture)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(chip_text(c))
+                        .when(self.text.on, |d| {
+                            d.child(
+                                div()
+                                    .id("look-text-off")
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(0., 0., 1., 0.15)))
+                                    .child("\u{2715}")
+                                    .on_click(cx.listener(|v, _, _, cx| v.toggle_text(cx))),
+                            )
+                        }),
                 ),
             );
         }
@@ -736,7 +1064,33 @@ mod tests {
 
     use rf_win::thumbs::Bgra;
 
-    use super::{FileStamp, ImageAction, PendingActions, detail_improves, encode_png, invert_pixels};
+    use std::sync::Arc;
+
+    use rf_win::ocr::{Text, Word};
+
+    use super::{Chip, FileStamp, ImageAction, PendingActions, TextState, chip, detail_improves, encode_png, invert_pixels};
+
+    #[test]
+    fn the_line_at_the_bottom_follows_the_text_being_asked_for() {
+        let read = TextState::Read(Arc::new(Text { lines: vec![vec![Word { text: "a".into(), x: 0., y: 0., w: 1., h: 1. }]], spaced: true }));
+        let empty = TextState::Read(Arc::new(Text::default()));
+        // nothing asked: nothing shown, whatever was read before
+        assert_eq!(chip(false, false, false, false, &read), None);
+        assert_eq!(chip(false, false, false, false, &TextState::NotRead), None);
+        // "Metni seç": reading, then how to select, or why there is nothing
+        assert_eq!(chip(true, false, false, false, &TextState::Reading), Some(Chip::Reading));
+        assert_eq!(chip(true, false, false, false, &read), Some(Chip::Hint));
+        assert_eq!(chip(true, false, false, false, &empty), Some(Chip::NoText));
+        assert_eq!(chip(true, false, false, false, &TextState::NoLanguage), Some(Chip::NoLanguage));
+        assert_eq!(chip(true, false, false, false, &TextState::Failed), Some(Chip::Failed));
+        // "Metni kopyala" with "Metni seç" off: reading, then the copy's answer for a moment, then nothing
+        assert_eq!(chip(false, true, false, false, &TextState::Reading), Some(Chip::Reading));
+        assert_eq!(chip(false, false, true, true, &read), Some(Chip::Copied));
+        assert_eq!(chip(false, false, true, false, &empty), Some(Chip::NoText));
+        assert_eq!(chip(false, false, true, false, &TextState::NoLanguage), Some(Chip::NoLanguage));
+        // a copy made while selecting says so over the hint
+        assert_eq!(chip(true, false, true, true, &read), Some(Chip::Copied));
+    }
 
     #[test]
     fn detail_must_add_pixels_without_changing_the_crop() {
@@ -760,6 +1114,10 @@ mod tests {
         assert!(pending.take().is_empty());
         pending.push(ImageAction::Copy);
         assert_eq!(pending.take(), vec![ImageAction::Copy]);
+        pending.push(ImageAction::CopyText);
+        pending.push(ImageAction::SelectText);
+        pending.push(ImageAction::CopyText);
+        assert_eq!(pending.take(), vec![ImageAction::CopyText, ImageAction::SelectText]);
     }
 
     #[test]
