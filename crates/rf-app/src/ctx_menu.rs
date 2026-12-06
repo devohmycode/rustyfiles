@@ -1136,6 +1136,13 @@ impl FolderView {
                         .checked(dual)
                         .hint("Ctrl+Shift+D"),
                 );
+                if dual {
+                    v.push(
+                        Item::action(t!("Panelleri karşılaştır"), icon(L::GitCompareArrows), |w, cx| w.dispatch_action(Box::new(crate::actions::ComparePanes), cx))
+                            .checked(self.is_compared())
+                            .hint("Shift+F2"),
+                    );
+                }
                 v.push(Item::action(t!("Raf"), icon(L::Inbox), |w, cx| w.dispatch_action(Box::new(crate::actions::ToggleShelf), cx)).checked(shelf));
                 v
             }

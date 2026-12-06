@@ -1700,7 +1700,10 @@ impl Workspace {
         if self.tabs[ix].right.is_some() {
             self.tabs[ix].right = None;
             self.tabs[ix].right_active = false;
-            self.tabs[ix].left.update(cx, |v, _| v.dual = false);
+            self.tabs[ix].left.update(cx, |v, _| {
+                v.dual = false;
+                v.compare = None;
+            });
         } else {
             let loc = self.tabs[ix].left.read(cx).location().clone();
             if matches!(loc, Location::Settings) {
@@ -1714,6 +1717,47 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Shift+F2: the two panes' folders are compared, or no longer. Each pane marks what the other folder lacks, what is newer or
+    /// older there and what differs, and selects what is worth copying over, so that Shift+F5 copies it (as Total Commander's
+    /// "Compare directories"). The marks follow the folders as they change. A tab with one pane gets its second pane first.
+    fn toggle_compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        if self.tabs[ix].right.is_none() {
+            self.toggle_dual_pane(window, cx);
+        }
+        let Tab { left, right, .. } = self.tabs[ix].clone();
+        // (Settings stays a single pane)
+        let Some(right) = right else { return };
+        if left.read(cx).is_compared() {
+            for v in [&left, &right] {
+                v.update(cx, |v, cx| {
+                    v.compare = None;
+                    cx.notify();
+                });
+            }
+        } else {
+            let (first, second) = crate::folder_view::compare::CompareLink::pair(&left, &right);
+            left.update(cx, |v, _| v.compare = Some(first));
+            right.update(cx, |v, _| v.compare = Some(second));
+            for v in [&left, &right] {
+                v.update(cx, |v, cx| v.select_compare_differences(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The files that only their contents can tell apart (same name, size and time in both panes) read and compared, the tab's
+    /// comparison started first if it is not on.
+    fn compare_contents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs[self.active].left.read(cx).is_compared() {
+            self.toggle_compare(window, cx);
+        }
+        let Tab { left, right, .. } = self.tabs[self.active].clone();
+        if let Some(right) = right {
+            crate::folder_view::compare::check_contents(&left, &right, window, cx);
+        }
     }
 
     /// Names the pane that owns the settings page's lens: the focused pane of the shown tab when `owner`, else none.
@@ -2478,7 +2522,10 @@ impl Workspace {
             t.left = right;
         }
         t.right_active = false;
-        t.left.update(cx, |v, _| v.dual = false);
+        t.left.update(cx, |v, _| {
+            v.dual = false;
+            v.compare = None;
+        });
         self.focus_active(window, cx);
         cx.notify();
     }
@@ -5689,6 +5736,27 @@ impl Workspace {
                 };
                 left = left.child(div().text_color(p.text).child(s));
             }
+            // a compared split tab (Shift+F2): what this pane's marks count, and the way to end the comparison
+            if let Some(marks) = tab.compare_marks(cx) {
+                left = left.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(L::GitCompareArrows).size(px(12.)))
+                        .children(crate::folder_view::compare::summary_chips(&marks.summary, p))
+                        .child(
+                            div()
+                                .id("cmp-end")
+                                .p_0p5()
+                                .rounded(theme::RADIUS_SM)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover).text_color(p.text))
+                                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new(t!("Karşılaştırmayı bitir")).build(w, cx))
+                                .child(Icon::new(L::X).size(px(12.)))
+                                .on_click(|_, window, cx| window.dispatch_action(Box::new(ComparePanes), cx)),
+                        ),
+                );
+            }
             if loading {
                 // a search says which step it is on (issue 67)
                 let text = tab.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
@@ -7285,6 +7353,8 @@ impl Render for Workspace {
                 crate::settings::update(cx, |s| s.sidebar_open = v);
             }))
             .on_action(cx.listener(|this, _: &ToggleDualPane, window, cx| this.toggle_dual_pane(window, cx)))
+            .on_action(cx.listener(|this, _: &ComparePanes, window, cx| this.toggle_compare(window, cx)))
+            .on_action(cx.listener(|this, _: &CompareContents, window, cx| this.compare_contents(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleShelf, _, cx| this.toggle_shelf(cx)))
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &ToggleAlwaysOnTop, window, _| this.toggle_always_on_top(window)))
