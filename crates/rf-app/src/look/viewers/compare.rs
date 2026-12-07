@@ -1,6 +1,6 @@
 //! Two files side by side (Space on two selected files): text and code line by line with their
-//! differences, other files as bytes from the first byte that differs. Everything is read and
-//! compared off the UI thread.
+//! differences, pictures under a curtain, one over the other or as their difference, other files
+//! as bytes from the first byte that differs. Everything is read and compared off the UI thread.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -16,14 +16,19 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rf_core::filediff::{self, LineDiff, RowKind};
+use rf_win::thumbs::Bgra;
 
 use crate::look::config::LookSettings;
 use crate::look::viewer::{Prepared, Probe, Viewer, looks_like_text};
+use crate::settings::LookImageTheme;
 use crate::t;
 use crate::theme::{self, Palette};
 
 /// Texts are compared line by line up to this size each; bigger files are compared as bytes.
 const TEXT_MAX: u64 = 16 << 20;
+/// Pictures are compared at most this many pixels a side: three of them (two and their
+/// difference) are held at once, and at the image viewer's 8192 that is over 700 MB.
+const PICTURE_SIDE: u32 = 4096;
 /// A line is drawn up to this many characters.
 const LINE_CUT: usize = 4000;
 /// Bytes rows shown around a difference.
@@ -53,7 +58,7 @@ impl CompareViewer {
         self.view = Some(cx.new(|cx| CompareView::new(left, right, cx)));
         let mut p = Prepared::new((1200.0, 760.0), title);
         p.fit_ratio = 0.9;
-        // two files: a drag does not take one of them out of the window
+        // a drag over a picture moves the curtain; the file of the window is not dragged out
         p.drag_by_body = false;
         p
     }
@@ -128,6 +133,41 @@ struct Texts {
     cols: usize,
 }
 
+struct Picture {
+    image: Arc<RenderImage>,
+    /// As decoded (at most `PICTURE_SIDE` a side).
+    shown: (u32, u32),
+    /// The picture's own size.
+    size: (u32, u32),
+}
+
+struct Pictures {
+    left: Picture,
+    right: Picture,
+    /// Where they differ, and how many pixels: only for two pictures of the same size.
+    difference: Option<(Arc<RenderImage>, u64)>,
+    identical: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureMode {
+    Curtain,
+    Overlay,
+    Difference,
+}
+
+impl PictureMode {
+    const ALL: [PictureMode; 3] = [PictureMode::Curtain, PictureMode::Overlay, PictureMode::Difference];
+
+    fn label(self) -> &'static str {
+        match self {
+            PictureMode::Curtain => t!("Perde"),
+            PictureMode::Overlay => t!("Üst üste bindir"),
+            PictureMode::Difference => t!("Fark"),
+        }
+    }
+}
+
 /// Two files as bytes, around the difference being looked at.
 struct Bytes {
     sizes: (u64, u64),
@@ -147,13 +187,15 @@ enum State {
     Loading,
     Failed(String),
     Text(Box<Texts>),
+    Pictures(Box<Pictures>),
     Bytes(Box<Bytes>),
 }
 
-/// What the background work hands back.
+/// What the background work hands back (pictures still as pixels: they become images here).
 enum Loaded {
     Failed(String),
     Text(Box<Texts>),
+    Pictures { left: (Bgra, (u32, u32)), right: (Bgra, (u32, u32)), difference: Option<(Bgra, u64)>, identical: bool },
     Bytes(Box<Bytes>),
 }
 
@@ -170,12 +212,30 @@ pub struct CompareView {
     hunk: Option<usize>,
     hoff: f32,
     view_w: Rc<Cell<f32>>,
+    // pictures
+    mode: PictureMode,
+    /// Where the curtain is, or how much the right picture shows through, from 0 to 1.
+    split: f32,
+    opacity: f32,
+    area: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the pictures were drawn last (relative to `area`): x, y, width, height.
+    placed: Option<(f32, f32, f32, f32)>,
 }
 
 impl CompareView {
     fn new(left: PathBuf, right: PathBuf, cx: &mut Context<Self>) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
-        cx.on_release(|v: &mut Self, _| v.cancelled.store(true, Ordering::Relaxed)).detach();
+        cx.on_release(|v: &mut Self, cx| {
+            v.cancelled.store(true, Ordering::Relaxed);
+            // the GPU's copies go with the view
+            if let State::Pictures(p) = std::mem::replace(&mut v.state, State::Loading) {
+                let p = *p;
+                for img in [Some(p.left.image), Some(p.right.image), p.difference.map(|d| d.0)].into_iter().flatten() {
+                    cx.drop_image(img, None);
+                }
+            }
+        })
+        .detach();
         let (l, r, c) = (left.clone(), right.clone(), cancelled.clone());
         let work = cx.background_spawn(async move { load(&l, &r, &c) });
         let task = cx.spawn(async move |this, cx| {
@@ -193,6 +253,11 @@ impl CompareView {
             hunk: None,
             hoff: 0.0,
             view_w: Rc::new(Cell::new(0.0)),
+            mode: PictureMode::Curtain,
+            split: 0.5,
+            opacity: 0.5,
+            area: Rc::new(Cell::new(Bounds::default())),
+            placed: None,
         }
     }
 
@@ -207,6 +272,19 @@ impl CompareView {
                     self.scroll.scroll_to_item(row, ScrollStrategy::Center);
                 }
                 State::Text(t)
+            }
+            Loaded::Pictures { left, right, difference, identical } => {
+                let picture = |(b, size): (Bgra, (u32, u32))| {
+                    let shown = (b.width, b.height);
+                    image_of(b).map(|image| Picture { image, shown, size })
+                };
+                match (picture(left), picture(right)) {
+                    (Some(left), Some(right)) => {
+                        let difference = difference.and_then(|(b, n)| image_of(b).map(|i| (i, n)));
+                        State::Pictures(Box::new(Pictures { left, right, difference, identical }))
+                    }
+                    _ => State::Failed(t!("Bu dosyalar karşılaştırılamadı").into()),
+                }
             }
             Loaded::Bytes(b) => State::Bytes(b),
         };
@@ -237,6 +315,15 @@ impl CompareView {
                 "up" => self.first_difference(cx),
                 _ => {}
             }
+        } else if matches!(self.state, State::Pictures(_)) {
+            let i = PictureMode::ALL.iter().position(|m| *m == self.mode).unwrap_or(0);
+            let n = PictureMode::ALL.len();
+            let to = match key {
+                "right" => (i + 1) % n,
+                "left" => (i + n - 1) % n,
+                _ => i,
+            };
+            self.mode = PictureMode::ALL[to];
         }
         cx.notify();
         true
@@ -294,15 +381,40 @@ impl CompareView {
         cx.notify();
     }
 
+    /// The pointer moved over the pictures: the curtain (or the right picture's opacity) follows it.
+    fn pointer(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((x, _, w, _)) = self.placed else { return };
+        if w <= 0.0 {
+            return;
+        }
+        let origin = self.area.get().origin;
+        let f = ((f32::from(at.x - origin.x) - x) / w).clamp(0.0, 1.0);
+        match self.mode {
+            PictureMode::Curtain => self.split = f,
+            PictureMode::Overlay => self.opacity = f,
+            PictureMode::Difference => return,
+        }
+        cx.notify();
+    }
+}
+
+fn image_of(b: Bgra) -> Option<Arc<RenderImage>> {
+    let buf = image::RgbaImage::from_raw(b.width, b.height, b.data)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Picture,
     Text,
     Bytes,
 }
 
 fn kind_of(probe: &Probe) -> Kind {
+    use super::image::ImageViewer;
+    if ImageViewer::default().can_handle(probe) {
+        return Kind::Picture;
+    }
     let size = std::fs::metadata(&probe.path).map_or(u64::MAX, |m| m.len());
     if size <= TEXT_MAX && looks_like_text(&probe.head) { Kind::Text } else { Kind::Bytes }
 }
@@ -320,6 +432,12 @@ fn load(left: &Path, right: &Path, cancelled: &AtomicBool) -> Option<Loaded> {
     }
     let r = match (kind_of(&pl), kind_of(&pr)) {
         (Kind::Text, Kind::Text) => load_text(left, right, cancelled),
+        (Kind::Picture, Kind::Picture) => match load_pictures(&pl, &pr, cancelled) {
+            Some(p) => Some(p),
+            // a picture the decoders cannot read is still a file: its bytes are compared
+            None if !cancelled.load(Ordering::Relaxed) => load_bytes(left, right, cancelled),
+            None => None,
+        },
         _ => load_bytes(left, right, cancelled),
     };
     if cancelled.load(Ordering::Relaxed) { None } else { r }
@@ -347,6 +465,55 @@ fn same_bytes(left: &Path, right: &Path, cancelled: &AtomicBool) -> std::io::Res
     }
     let first = filediff::first_difference(&mut File::open(left)?, &mut File::open(right)?, &|| cancelled.load(Ordering::Relaxed))?;
     Ok(first.is_none())
+}
+
+fn load_pictures(left: &Probe, right: &Probe, cancelled: &AtomicBool) -> Option<Loaded> {
+    use rf_win::look::decode::{decode_full, decode_picture, is_raw};
+    let decode = |p: &Probe| {
+        let d = if is_raw(&p.ext) { decode_picture(&p.path, PICTURE_SIDE) } else { decode_full(&p.path, PICTURE_SIDE) };
+        match d {
+            Ok(d) => {
+                let size = (d.width, d.height);
+                d.frames.into_iter().next().map(|(b, _)| (b, size))
+            }
+            Err(e) => {
+                log::debug!("look compare: {}: {e:#}", p.path.display());
+                None
+            }
+        }
+    };
+    let l = decode(left)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let r = decode(right)?;
+    let difference = difference(&l.0, &r.0);
+    let identical = same_bytes(&left.path, &right.path, cancelled).unwrap_or(false);
+    Some(Loaded::Pictures { left: l, right: r, difference, identical })
+}
+
+/// Where two pictures of the same size differ: the left picture dimmed to grey, each pixel that
+/// differs in magenta (brighter where it differs more), and how many differ. `None` for two
+/// sizes. Pixels are BGRA.
+pub(crate) fn difference(a: &Bgra, b: &Bgra) -> Option<(Bgra, u64)> {
+    if (a.width, a.height) != (b.width, b.height) || a.data.len() != b.data.len() {
+        return None;
+    }
+    let mut data = Vec::with_capacity(a.data.len());
+    let mut differing = 0u64;
+    for (pa, pb) in a.data.chunks_exact(4).zip(b.data.chunks_exact(4)) {
+        let d = pa.iter().zip(pb).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+        if d == 0 {
+            // (Rec. 601 weights on B, G, R)
+            let grey = ((pa[0] as u32 * 29 + pa[1] as u32 * 150 + pa[2] as u32 * 77) >> 10) as u8;
+            data.extend_from_slice(&[grey, grey, grey, 255]);
+        } else {
+            differing += 1;
+            let s = (96 + d as u32 * 2).min(255) as u8;
+            data.extend_from_slice(&[s, 0, s, 255]);
+        }
+    }
+    Some((Bgra { width: a.width, height: a.height, data }, differing))
 }
 
 type ByteWindow = (u64, Vec<u8>, Vec<u8>, u64);
@@ -645,6 +812,130 @@ impl CompareView {
             .into_any_element()
     }
 
+    fn render_pictures(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let State::Pictures(pics) = &self.state else { return div().into_any_element() };
+        let light = cx.global::<LookSettings>().look_image_theme == LookImageTheme::Light;
+        let (bg, fg) = if light { (rgb(0xf3f3f3), rgb(0x1a1a1a)) } else { (rgb(0x1c1c1c), rgb(0xf0f0f0)) };
+        let size = |pic: &Picture| format!("{}×{}", pic.size.0, pic.size.1);
+        let status = if pics.identical {
+            t!("Dosyalar aynı").to_string()
+        } else {
+            match &pics.difference {
+                Some((_, 0)) => t!("Pikseller aynı").to_string(),
+                Some((_, n)) => {
+                    let total = (pics.left.shown.0 as u64 * pics.left.shown.1 as u64).max(1);
+                    t!("{n} piksel farklı (%{p})").replace("{n}", &n.to_string()).replace("{p}", &format!("{:.2}", *n as f64 * 100.0 / total as f64))
+                }
+                None => format!("{} · {}", t!("Boyutlar farklı"), format_args!("{}  ↔  {}", size(&pics.left), size(&pics.right))),
+            }
+        };
+        let hint = match self.mode {
+            PictureMode::Curtain | PictureMode::Overlay => Some(t!("İşaretçiyi resmin üstünde gezdirin")),
+            PictureMode::Difference if pics.difference.is_none() => Some(t!("Fark yalnız aynı boyuttaki resimlerde gösterilir")),
+            PictureMode::Difference => None,
+        };
+        let mode = self.mode;
+        let modes = h_flex().gap_1().flex_shrink_0().children(PictureMode::ALL.iter().enumerate().map(|(i, m)| {
+            let m = *m;
+            div()
+                .id(("cmp-mode", i))
+                .px_2p5()
+                .py_1()
+                .rounded(theme::RADIUS_SM)
+                .when(m == mode, |d| d.bg(p.selection))
+                .hover(|s| s.bg(p.hover))
+                .child(m.label())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.mode = m;
+                    cx.notify();
+                }))
+        }));
+        let top = bar(p)
+            .child(modes)
+            .child(div().flex_1().min_w_0().truncate().text_color(p.text_secondary).child(status))
+            .when_some(hint, |d, h| d.child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(h)));
+
+        // The left picture fitted to the room (never enlarged); the right one in the same place,
+        // scaled into it: one picture saved at two sizes lines up.
+        let area = self.area.get();
+        let (aw, ah) = (f32::from(area.size.width) - 24.0, f32::from(area.size.height) - 24.0);
+        let (lw, lh) = (pics.left.shown.0 as f32, pics.left.shown.1 as f32);
+        let placed = (aw > 0.0 && ah > 0.0).then(|| {
+            let s = (aw / lw.max(1.0)).min(ah / lh.max(1.0)).min(1.0);
+            let (w, h) = ((lw * s).round(), (lh * s).round());
+            (((aw + 24.0 - w) / 2.0).round(), ((ah + 24.0 - h) / 2.0).round(), w, h)
+        });
+        self.placed = placed;
+        let seen = self.area.clone();
+        let me = cx.entity();
+        let mut stage = div()
+            .id("cmp-pictures")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .bg(bg)
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.pointer(ev.position, cx)))
+            .child(
+                canvas(
+                    move |b, _, cx| {
+                        if seen.get() != b {
+                            seen.set(b);
+                            // the pictures were placed for the old room: once more
+                            me.update(cx, |_, cx| cx.notify());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        if let Some((x, y, w, h)) = placed {
+            let left = pics.left.image.clone();
+            let right = pics.right.image.clone();
+            let at = |i: Arc<RenderImage>| gpui_kit::img(i).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h));
+            stage = match self.mode {
+                PictureMode::Curtain => {
+                    let cut = (w * self.split).round();
+                    stage
+                        .child(at(right).object_fit(ObjectFit::Contain))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(cut))
+                                .h(px(h))
+                                .overflow_hidden()
+                                .child(gpui_kit::img(left).absolute().left_0().top_0().w(px(w)).h(px(h)).object_fit(ObjectFit::Fill)),
+                        )
+                        .child(div().absolute().left(px(x + cut - 1.0)).top(px(y)).w(px(2.)).h(px(h)).bg(white()).shadow_md())
+                }
+                PictureMode::Overlay => stage
+                    .child(at(left).object_fit(ObjectFit::Fill))
+                    .child(div().absolute().inset_0().opacity(self.opacity).child(at(right).object_fit(ObjectFit::Contain))),
+                PictureMode::Difference => match &pics.difference {
+                    Some((d, _)) => stage.child(at(d.clone()).object_fit(ObjectFit::Fill)),
+                    None => stage.child(
+                        div().absolute().inset_0().flex().items_center().justify_center().text_color(fg).opacity(0.7).child(format!(
+                            "{}  ↔  {}",
+                            size(&pics.left),
+                            size(&pics.right)
+                        )),
+                    ),
+                },
+            };
+            // which file is where
+            let badge = |name: String| div().px_2().py_0p5().rounded(px(6.)).bg(hsla(0., 0., 0., 0.6)).text_color(white()).text_xs().max_w(px(360.)).truncate().child(name);
+            stage = stage
+                .child(div().absolute().left(px(12.)).bottom(px(10.)).child(badge(super::file_name(&self.left))))
+                .child(div().absolute().right(px(12.)).bottom(px(10.)).child(badge(super::file_name(&self.right))));
+        }
+        v_flex().size_full().bg(p.content_bg).child(top).child(stage).into_any_element()
+    }
+
     fn render_bytes(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let State::Bytes(b) = &self.state else { return div().into_any_element() };
         let sizes = format!("{}  ↔  {}", rf_core::format::size(b.sizes.0), rf_core::format::size(b.sizes.1));
@@ -727,6 +1018,7 @@ impl Render for CompareView {
                 .into_any_element(),
             State::Failed(e) => div().size_full().p_4().bg(p.content_bg).text_color(p.danger).child(e.clone()).into_any_element(),
             State::Text(_) => self.render_text(&p, cx),
+            State::Pictures(_) => self.render_pictures(&p, cx),
             State::Bytes(_) => self.render_bytes(&p, cx),
         }
     }
@@ -734,7 +1026,9 @@ impl Render for CompareView {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex_row, shown_line};
+    use rf_win::thumbs::Bgra;
+
+    use super::{difference, hex_row, shown_line};
 
     #[test]
     fn hex_rows_mark_the_bytes_that_differ() {
@@ -749,6 +1043,22 @@ mod tests {
         assert_eq!(marks, [3..5]);
         assert_eq!(text, "A·");
         assert!(hex_row(&[], &[1, 2]).1.is_empty());
+    }
+
+    #[test]
+    fn the_difference_of_two_pictures() {
+        let a = Bgra { width: 2, height: 1, data: vec![10, 20, 30, 255, 0, 0, 0, 255] };
+        let mut b = Bgra { width: 2, height: 1, data: a.data.clone() };
+        let (same, n) = difference(&a, &b).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(same.data[3], 255);
+        assert_eq!(same.data[0], same.data[1], "an equal pixel is grey");
+        b.data[4] = 100;
+        let (d, n) = difference(&a, &b).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&d.data[4..8], &[255, 0, 255, 255], "a pixel that differs much is bright magenta");
+        let other = Bgra { width: 1, height: 2, data: a.data.clone() };
+        assert!(difference(&a, &other).is_none(), "two sizes have no difference picture");
     }
 
     #[test]
