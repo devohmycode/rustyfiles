@@ -236,6 +236,9 @@ impl FolderView {
         // then shrank (issues 4146, 4058: it was held back only where it had come back empty the last time for the same kind of
         // item, so the first menu of each kind opened with it and changed size).
         let menu_view = fluent_menu::show_context_holding(menu, pos, "more", window, cx);
+        if crate::menu_layout::arranged(&cx.global::<crate::settings::Settings>().menu) {
+            menu_view.update(cx, |m, _| m.keep_held_places());
+        }
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
         let send_to = !background && send_to_fits(&items, cx);
@@ -350,6 +353,9 @@ impl FolderView {
                 };
                 let _ = _open_with;
                 let more = with_packaged(packaged, more, &cx.global::<crate::settings::Settings>().menu, &names);
+                let which = if background { crate::menu_layout::Which::Background } else { crate::menu_layout::Which::Items };
+                // the commands the user gave a place of their own go there, out of "Show more options"
+                let (more, placed) = crate::menu_layout::take_programs(more, &cx.global::<crate::settings::Settings>().menu, which, &names);
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
@@ -359,6 +365,8 @@ impl FolderView {
                         if inline {
                             m.inline_pending("more", cx);
                         }
+                        // (last: "Show more options" finds its own place by the names of the rows after it, the waiting ones too)
+                        m.fill_waiting(&placed, cx);
                     });
                 }
             });
@@ -473,7 +481,14 @@ impl FolderView {
         let has_files = !self.selected_is_single_dir() || items.len() > 1;
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
-        let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
+        let (show_flatten, explorer_theme) = (prefs.show_flatten, prefs.windows_file_explorer_theme);
+        // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
+        // with Settings › General › "Always show every command" (the full menus are long).
+        let extended = shift_down() || prefs.menu_show_all;
+        // A menu the user arranged: every command is made, each a row of its own, and `menu_layout::arrange` keeps the ones wanted.
+        let arranged = crate::menu_layout::arranged(&prefs.menu);
+        let full = extended || arranged;
+        let mp = crate::menu_layout::switches(&prefs.menu, crate::menu_layout::Which::Items, extended);
         let mut v: Vec<Item> = Vec::new();
 
         let open_icon = if explorer_theme {
@@ -507,7 +522,7 @@ impl FolderView {
         // (the row of Open, which a variant of it can sit beside: in a new tab for a folder, as administrator for a program)
         let mut open_row = None;
         if mp.open {
-            open_row = Some(v.len());
+            open_row = (!arranged).then_some(v.len());
             v.push(Item::action(t!("Aç"), open_icon, act(me, |v, _, cx| v.open_from_menu(cx))).hint(crate::keymap_editor::menu_keys("Enter", cx)));
         }
         // a shortcut's "Open file location" right under Open, as in Explorer (issue 317): its target's folder, with the target selected
@@ -609,9 +624,6 @@ impl FolderView {
             }
             v.push(row);
         }
-        // The commands seldom needed come with Shift held (Shift+right-click, Shift+F10), as Explorer's extended commands do, or always
-        // with Settings › General › "Always show every command" (the full menus are long).
-        let full = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
         if full && !in_archive {
             v.push(Item::action(t!("Çoğalt"), icon(L::CopyPlus), act(me, |v, _, cx| v.duplicate_selected(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+Alt+D", cx)));
             // which programs hold these open (the reason a delete or a move says another program uses a file)
@@ -935,7 +947,7 @@ impl FolderView {
             }));
         }
         v.push(Item::Separator);
-        v.push(Item::Sub { hint: (!full).then(|| "Shift".into()),
+        v.push(Item::Sub { hint: (!extended).then(|| "Shift".into()),
             mnemonic: None,
             label: t!("Diğer seçenekleri göster").into(),
             icon: icon(L::Ellipsis),
@@ -954,6 +966,8 @@ impl FolderView {
             quick.retain(|q| q.icon != L::Share2);
         }
         own_access_keys(&mut v);
+        let own = if in_archive { Vec::new() } else { self.own_actions(crate::menu_layout::Which::Items, dir, items, cx) };
+        let v = crate::menu_layout::arrange(v, own, &cx.global::<crate::settings::Settings>().menu, crate::menu_layout::Which::Items, extended);
         Menu { quick, items: v }
     }
 
@@ -983,7 +997,8 @@ impl FolderView {
         let mode = self.view_mode;
         let sort = self.sort;
         let group = self.group;
-        let mp = cx.global::<crate::settings::Settings>().menu.clone();
+        let extended = shift_down() || cx.global::<crate::settings::Settings>().menu_show_all;
+        let mp = crate::menu_layout::switches(&cx.global::<crate::settings::Settings>().menu, crate::menu_layout::Which::Background, extended);
         let mut v: Vec<Item> = Vec::new();
         v.push(Item::sub(t!("Sayfa düzeni"), icon(L::LayoutGrid), layout_items(me, mode, self.grid_style, cx)));
         v.push(Item::sub(t!("Sırala"), icon(L::ArrowUpDown), sort_items(me, sort, self.sort_offers(cx), self.property_sort_items(me, cx))));
@@ -993,7 +1008,7 @@ impl FolderView {
         if mp.refresh {
             v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
         }
-        if cx.global::<crate::settings::Settings>().menu.select {
+        if mp.select {
             v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, !self.selected.is_empty(), self.is_compared(), cx)));
         }
         v.push(Item::Separator);
@@ -1071,10 +1086,30 @@ impl FolderView {
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
+        let own = if in_archive { Vec::new() } else { self.own_actions(crate::menu_layout::Which::Background, dir, &[], cx) };
+        let v = crate::menu_layout::arrange(v, own, &cx.global::<crate::settings::Settings>().menu, crate::menu_layout::Which::Background, extended);
         Menu { quick: self.quick_clipboard(me, false), items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
+    /// The user's own actions for these items (none: the folder's empty space), by their ids. Started as the toolbar's own commands
+    /// are, which hands each path over as an argument of its own. None on a server: a program could not open what it is given.
+    fn own_actions(&self, which: crate::menu_layout::Which, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Vec<(String, Item)> {
+        if rf_win::ftp::is_remote(dir) {
+            return Vec::new();
+        }
+        let actions = crate::menu_layout::actions(&cx.global::<crate::settings::Settings>().menu, which, items);
+        actions
+            .into_iter()
+            .map(|(id, label, command)| {
+                let picture = command.icon_path().and_then(|p| self.images.update(cx, |images, cx| images.shell_icon_ui(&p, 16, cx)));
+                let (dir, items) = (dir.to_path_buf(), items.to_vec());
+                let run = move |w: &mut Window, cx: &mut App| crate::quick_commands::run(command.clone(), Some(dir.clone()), items.clone(), w, cx);
+                (id, Item::action(label, picture.map(MenuIcon::Image).unwrap_or(icon(L::Play)), run))
+            })
+            .collect()
+    }
+
     pub(crate) fn rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // (Home's recent item has no row to rename in: the rename dialog)
         if self.selection_paths().len() > 1 || self.home_target().is_some() {
@@ -2487,7 +2522,7 @@ pub(crate) fn seen_commands() -> Vec<(String, String, CommandOrigin)> {
 }
 
 /// A row's name, `None` for a separator.
-fn item_title(it: &Item) -> Option<String> {
+pub(crate) fn item_title(it: &Item) -> Option<String> {
     match it {
         Item::Action { label, .. } | Item::Sub { label, .. } => Some(label.to_string()),
         Item::Pair { right, .. } => Some(right.label.to_string()),
@@ -2749,7 +2784,9 @@ fn send_to_targets() -> Vec<SendTarget> {
 /// on an FTP server: a drop needs the shell's own items of real files).
 fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
     let Some(parent) = items.first().and_then(|p| p.parent()) else { return false };
-    cx.global::<crate::settings::Settings>().menu.send_to
+    let s = cx.global::<crate::settings::Settings>();
+    // (as if Shift were held: it may be let go before the menu asks a second time, and `menu_layout::arrange` has the last word)
+    crate::menu_layout::switches(&s.menu, crate::menu_layout::Which::Items, true).send_to
         && !rf_win::ftp::is_remote(parent)
         && items.iter().all(|p| p.parent() == Some(parent) && !(crate::archive_view::split(p).is_some() && !p.exists()))
 }

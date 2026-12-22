@@ -370,7 +370,7 @@ pub(crate) fn collecting() -> bool {
 }
 
 /// Notes a setting's texts (the card and row builders call it; a no-op outside a search).
-fn note_setting(title: &str, desc: Option<&str>) {
+pub(crate) fn note_setting(title: &str, desc: Option<&str>) {
     COLLECT.with(|c| {
         if let Some(list) = c.borrow_mut().as_mut() {
             let (sub, expander) = COLLECT_AT.with(|a| a.get());
@@ -896,7 +896,7 @@ pub(crate) fn button(id: impl Into<ElementId>, p: &Palette, label: impl Into<Sha
         .into_any_element()
 }
 
-fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
+pub(crate) fn icon_button(id: impl Into<ElementId>, p: &Palette, icon: L, tip: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let tip: SharedString = tip.into();
     let dark = p.dark;
     let base = div()
@@ -1107,7 +1107,7 @@ fn disk_kinds(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
 }
 
 /// A card that opens to show `children` (state kept per `key`).
-fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
+pub(crate) fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
     let open = ui(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))
@@ -1538,6 +1538,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
 /// Marks a setting's row for a moment and scrolls the page to it at its first paint (a search result or a related setting was
 /// picked: issue 126).
 pub(crate) fn mark_found(title: String, window: &mut Window, cx: &mut App) {
+    crate::menu_editor::show_menu_with(&title, cx);
     // (counted for good, not from the last pick: the animation of a finished pick must not be taken for the next one's)
     let generation = FIND_PICKS.with(|c| {
         c.set(c.get() + 1);
@@ -2468,51 +2469,7 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 
     part_at(v.len(), Sub::ContextMenu);
     v.push(section(p, t!("Sağ tık menüsü")));
-    let m = s.menu.clone();
-    let pp = *p;
-    v.push(expander(
-        "ctx",
-        p,
-        L::SquareMenu,
-        t!("Bağlam menüsü seçenekleri"),
-        Some(t!("Menüde hangi komutların görüneceği")),
-        None,
-        move || {
-            type Set = fn(&mut Settings, bool);
-            let rows: [(&str, bool, Set); 20] = [
-                (t!("Yeni sekmede aç"), m.open_in_new_tab, |s, v| s.menu.open_in_new_tab = v),
-                (t!("Yeni sekmede arka planda aç"), m.open_in_background_tab, |s, v| s.menu.open_in_background_tab = v),
-                (t!("Yeni pencerede aç"), m.open_in_new_window, |s, v| s.menu.open_in_new_window = v),
-                (t!("Öğe yolunu kopyala"), m.copy_path, |s, v| s.menu.copy_path = v),
-                (t!("Kısayol oluştur"), m.create_shortcut, |s, v| s.menu.create_shortcut = v),
-                (t!("Kenar çubuğuna sabitle"), m.pin, |s, v| s.menu.pin = v),
-                (t!("Sıkıştır / Çıkar"), m.compress, |s, v| s.menu.compress = v),
-                (t!("Dönüştür"), m.convert, |s, v| s.menu.convert = v),
-                (t!("Etiketler"), m.tags, |s, v| s.menu.tags = v),
-                (t!("Seç"), m.select, |s, v| s.menu.select = v),
-                (t!("Rafa ekle"), m.shelf, |s, v| s.menu.shelf = v),
-                (t!("Terminalde aç"), m.terminal, |s, v| s.menu.terminal = v),
-                (t!("Gönder"), m.send_to, |s, v| s.menu.send_to = v),
-                (t!("Yazdır"), m.print, |s, v| s.menu.print = v),
-                (t!("Klasöre taşı"), m.move_to, |s, v| s.menu.move_to = v),
-                (t!("Git alt menüsü (depo başlat, klonla)"), m.git_menu, |s, v| s.menu.git_menu = v),
-                (t!("Aç"), m.open, |s, v| s.menu.open = v),
-                (t!("Özellikler"), m.properties, |s, v| s.menu.properties = v),
-                (t!("Yenile"), m.refresh, |s, v| s.menu.refresh = v),
-                (t!("Gizli öğeleri göster"), m.show_hidden, |s, v| s.menu.show_hidden = v),
-            ];
-            rows.into_iter()
-                .enumerate()
-                .map(|(i, (label, on, set))| {
-                    // (Create shortcut is one of the seldom-used commands, which come with Shift+F10 (Shift+right-click is Windows' classic menu, issue 833): said here, where its switch is, since
-                    // a Discord report took the switch for broken)
-                    let hint = (label == t!("Kısayol oluştur")).then(|| t!("Shift+sağ tık ya da Shift+F10 ile gelir, ya da \"Sağ tık menüsünde her zaman tüm komutlar\" açıkken"));
-                    sub(&pp, label, hint, switch(("ctx-sw", i), &pp, on, move |_, cx| settings::update(cx, |s| set(s, !on))))
-                })
-                .collect()
-        },
-        cx,
-    ));
+    v.push(crate::menu_editor::card(p, s, cx));
     v.push(card(
         p,
         L::Replace,
@@ -6134,7 +6091,7 @@ fn wt_profile_menu(chosen: Option<&WtChoice>, cx: &mut App) -> Vec<Item> {
 }
 
 /// A button with a chevron that opens a menu right under it (the menu's items are made when it is clicked).
-fn menu_button(id: &'static str, p: &Palette, label: impl Into<SharedString>, items: impl Fn(&mut App) -> Vec<Item> + 'static) -> AnyElement {
+pub(crate) fn menu_button(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, items: impl Fn(&mut App) -> Vec<Item> + 'static) -> AnyElement {
     let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let seen = bounds.clone();
     div()
@@ -6442,7 +6399,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
 }
 
 /// "iso, .PSD ;; insv" → ".iso;.psd;.insv": dots added, lowercase, no duplicates.
-fn normalize_exts(text: &str) -> String {
+pub(crate) fn normalize_exts(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for part in text.split([';', ',', ' ']) {
         let p = part.trim().trim_start_matches('*').to_lowercase();

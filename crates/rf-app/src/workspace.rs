@@ -6851,6 +6851,8 @@ impl Workspace {
         };
         // Explorer's access keys, as the file list's menu has them (issue 1456: R for Properties did nothing on a drive)
         crate::ctx_menu::own_access_keys(&mut items);
+        // a command hidden in the menu of files and folders is hidden here too
+        let items = crate::menu_layout::without_hidden(items, &cx.global::<crate::settings::Settings>().menu);
         let menu = if cx.global::<crate::settings::Settings>().windows_file_explorer_theme {
             crate::fluent_menu::show_context_original_icons(Menu { quick, items }, at, window, cx)
         } else {

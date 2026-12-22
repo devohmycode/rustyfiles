@@ -840,6 +840,25 @@ show_hidden = true").unwrap();
     }
 
     #[test]
+    fn an_arranged_menu_is_written_and_read_back() {
+        use crate::menu_layout::{Which, add_action, add_submenu, arranged, edit};
+        use crate::quick_commands::QuickCommand;
+        let mut s = Settings::default();
+        edit(&mut s.menu, Which::Background, |rows| {
+            add_submenu(rows, 0, "Mine");
+            let inside = rows.remove(1);
+            rows[0].rows.push(inside);
+            let command = QuickCommand { label: String::new(), program: r"C:\Tools\a b.exe".into(), arguments: "\"x y\" {folder}".into(), icon: None, tooltip: String::new(), in_menu: false };
+            add_action(rows, "Tool".into(), ".png".into(), command);
+        });
+        let read: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(read.menu, s.menu);
+        // a file from before the menu could be arranged
+        let old: Settings = toml::from_str("[menu]\nopen = false").unwrap();
+        assert!(!arranged(&old.menu) && !old.menu.open);
+    }
+
+    #[test]
     fn a_double_click_on_a_tab_does_not_close_it_until_asked() {
         assert!(!Settings::default().double_click_closes_tab, "issue 2906: off by default, a double click is easy to make by accident");
         // a settings file written before the switch existed reads as off

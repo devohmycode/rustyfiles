@@ -306,6 +306,9 @@ pub struct MenuView {
     pending_since: std::collections::HashMap<&'static str, Instant>,
     /// Rows held back until their lazy items arrive (`hold_back`): added at the end, after a line, only when something came.
     held: std::collections::HashMap<&'static str, Item>,
+    /// Where each held-back row stood, for a menu the user arranged ([`MenuView::keep_held_places`]).
+    held_places: std::collections::HashMap<&'static str, HeldPlace>,
+    keep_held: bool,
     hover_gen: u64,
     focus: FocusHandle,
     /// Set when the levels live in their own Acrylic popup windows.
@@ -444,6 +447,8 @@ fn show_ex(
         pending: Default::default(),
         pending_since: Default::default(),
         held: Default::default(),
+        held_places: Default::default(),
+        keep_held: false,
         hover_gen: 0,
         focus: cx.focus_handle(),
         popup: None,
@@ -1091,6 +1096,86 @@ fn capsule_target(hl: Option<(usize, usize)>, open: &[usize], lv: usize, items: 
     if on_level.is_some() { Capsule::Hidden } else { Capsule::Gone }
 }
 
+/// Where a held-back row stood: told by the rows after it, since the list can change before it comes back.
+struct HeldPlace {
+    /// The names of the rows after it, nearest first.
+    after: Vec<SharedString>,
+    line_before: bool,
+    line_after: bool,
+}
+
+impl HeldPlace {
+    fn name(it: &Item) -> Option<&SharedString> {
+        match it {
+            Item::Action { label, .. } | Item::Sub { label, .. } => Some(label),
+            Item::Pair { left, .. } => Some(&left.label),
+            Item::Separator => None,
+        }
+    }
+
+    fn of(rows: &[Item], ix: usize) -> Self {
+        let line = |i: Option<usize>| i.and_then(|i| rows.get(i)).is_some_and(|it| matches!(it, Item::Separator));
+        Self { after: rows[ix + 1..].iter().filter_map(Self::name).cloned().collect(), line_before: line(ix.checked_sub(1)), line_after: line(Some(ix + 1)) }
+    }
+
+    fn put_back(&self, rows: &mut Vec<Item>, item: Item) {
+        let next = self.after.iter().find_map(|n| rows.iter().rposition(|it| Self::name(it) == Some(n)));
+        // (the line between the row before and the row after is taken out, and the lines the row had are put around it)
+        let mut at = next.unwrap_or(rows.len());
+        while at > 0 && matches!(rows[at - 1], Item::Separator) {
+            rows.remove(at - 1);
+            at -= 1;
+        }
+        let mut put = Vec::with_capacity(3);
+        if self.line_before {
+            put.push(Item::Separator);
+        }
+        put.push(item);
+        if self.line_after {
+            put.push(Item::Separator);
+        }
+        rows.splice(at..at, put);
+    }
+}
+
+#[cfg(test)]
+mod held_place_tests {
+    use super::{HeldPlace, Item, MenuIcon, without_stray_separators};
+
+    /// "|" is a line.
+    fn rows(names: &[&str]) -> Vec<Item> {
+        names.iter().map(|n| if *n == "|" { Item::Separator } else { Item::action(n.to_string(), MenuIcon::None, |_, _| {}) }).collect()
+    }
+
+    fn back(before: &[&str], held: usize, gone: &[&str]) -> Vec<String> {
+        let mut all = rows(before);
+        let place = HeldPlace::of(&all, held);
+        let item = all.remove(held);
+        let mut left = without_stray_separators(all);
+        left.retain(|it| HeldPlace::name(it).is_none_or(|n| !gone.contains(&n.as_ref())));
+        let mut left = without_stray_separators(left);
+        place.put_back(&mut left, item);
+        without_stray_separators(left).iter().map(|it| HeldPlace::name(it).map_or("|".into(), |n| n.to_string())).collect()
+    }
+
+    #[test]
+    fn a_held_back_row_returns_where_it_stood() {
+        for (menu, ix) in [
+            (&["more", "a", "b"][..], 0),
+            (&["a", "more", "b"], 1),
+            (&["a", "|", "more", "b"], 2),
+            (&["a", "more", "|", "b"], 1),
+            (&["a", "|", "more", "|", "b"], 2),
+            (&["a", "|", "more"], 2),
+            (&["a", "more"], 1),
+        ] {
+            assert_eq!(back(menu, ix, &[]), menu);
+        }
+        // the row after it went meanwhile: before the one after that
+        assert_eq!(back(&["a", "more", "b", "c"], 1, &["b"]), ["a", "more", "c"]);
+    }
+}
+
 /// A list without separators at its ends or two in a row (what is left when a row between them goes).
 pub(crate) fn without_stray_separators(items: Vec<Item>) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
@@ -1200,11 +1285,31 @@ impl MenuView {
     pub fn hold_back(&mut self, key: &'static str) {
         let pos = self.root.iter().position(|it| matches!(it, Item::Sub { items: Sub::Pending { key: k, .. }, .. } if *k == key));
         if let Some(ix) = pos {
+            self.held_places.insert(key, HeldPlace::of(&self.root, ix));
             let mut root: Vec<Item> = self.root.iter().cloned().collect();
             let item = root.remove(ix);
             self.root = Rc::new(without_stray_separators(root));
             self.held.insert(key, item);
         }
+    }
+
+    /// Puts the programs' commands that came in the rows that wait for them; a row nothing came for goes (`menu_layout::fill`).
+    pub fn fill_waiting(&mut self, came: &std::collections::HashMap<String, Vec<Item>>, cx: &mut Context<Self>) {
+        let Some(root) = crate::menu_layout::fill(&self.root, came) else { return };
+        // (rows that moved: an open submenu or the highlight would be another row's)
+        if root.len() != self.root.len() {
+            self.open.clear();
+            self.hl = None;
+        }
+        self.root = Rc::new(root);
+        self.root_gen += 1;
+        self.glides.borrow_mut().clear();
+        cx.notify();
+    }
+
+    /// A held-back row comes back where it stood instead of at the end: the user chose its place.
+    pub fn keep_held_places(&mut self) {
+        self.keep_held = true;
     }
 
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
@@ -1213,8 +1318,18 @@ impl MenuView {
         // a held-back row whose items came: it joins the menu at the end
         if !empty && matches!(p, Pending::Ready(_)) && let Some(item) = self.held.remove(key) {
             let mut root: Vec<Item> = self.root.iter().cloned().collect();
-            root.push(Item::Separator);
-            root.push(item);
+            match self.held_places.remove(key).filter(|_| self.keep_held) {
+                Some(place) => {
+                    // (a submenu open below the row would be another row's after it)
+                    self.open.clear();
+                    self.hl = None;
+                    place.put_back(&mut root, item);
+                }
+                None => {
+                    root.push(Item::Separator);
+                    root.push(item);
+                }
+            }
             self.root = Rc::new(without_stray_separators(root));
             self.root_gen += 1;
             self.glides.borrow_mut().clear();

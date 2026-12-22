@@ -30,7 +30,7 @@ fn program_arguments(command: &QuickCommand, folder: Option<&Path>, selected: &[
     Ok(arguments)
 }
 
-fn valid_program(program: &str) -> bool {
+pub(crate) fn valid_program(program: &str) -> bool {
     let expanded = expand_path(program);
     !expanded.is_empty() && (!rf_core::addrcmd::has_dir_part(&expanded) || Path::new(&expanded).is_absolute())
 }
@@ -168,13 +168,16 @@ pub(crate) fn edit(index: Option<usize>, window: &mut Window, cx: &mut App) {
     });
 }
 
-fn pick_icon(input: Entity<InputState>, window: &Window, cx: &mut App) {
+pub(crate) fn pick_icon(input: Entity<InputState>, window: &Window, cx: &mut App) {
+    pick_file(input, tx("Simge seçin", "Choose an icon"), tx("Simge dosyaları", "Icon files"), "*.ico;*.png;*.exe;*.lnk", window, cx);
+}
+
+/// Asks for a file and writes its path into `input`.
+pub(crate) fn pick_file(input: Entity<InputState>, title: &'static str, files: &'static str, pattern: &'static str, window: &Window, cx: &mut App) {
     let window = window.window_handle();
     let (send, receive) = futures::channel::oneshot::channel();
-    let title = tx("Simge seçin", "Choose an icon");
-    let files = tx("Simge dosyaları", "Icon files");
     rf_win::sta::run(move |owner| {
-        let _ = send.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::File { filters: &[(files, "*.ico;*.png;*.exe;*.lnk")] }));
+        let _ = send.send(rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::File { filters: &[(files, pattern)] }));
     });
     cx.spawn(async move |cx| {
         if let Ok(Some(path)) = receive.await {

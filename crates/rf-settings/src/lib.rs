@@ -849,9 +849,47 @@ pub struct ArchiveChoices {
     pub own: String,
 }
 
+/// When a row of a right-click menu the user arranged is shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowShow {
+    #[default]
+    Always,
+    /// With Shift held only (or with "Always show every command").
+    Shift,
+    Never,
+}
+
+/// One row of a right-click menu the user arranged: a command by its id (`menu_layout`), a program's command, an action of the
+/// user's own, a line, or a submenu of their own.
+/// The id is a text, so a command this version does not know (a settings file from a newer one) is kept and passed over.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuRow {
+    pub id: String,
+    pub show: RowShow,
+    /// The name of a submenu or an action of the user's own, or of a program's command; empty for the rest.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// What is in a submenu of the user's own. One level only: a submenu holds no other.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<MenuRow>,
+    /// The kinds of file an action of the user's own is for (".png;.jpg"); empty: everything.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub extensions: String,
+    /// What an action of the user's own starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<quick_command::QuickCommand>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuPrefs {
+    /// The menu of files and folders as the user arranged it. Empty: the built-in menu, with the switches below. Both arrangements
+    /// are made together, and while there is one the switches of single commands are not read.
+    pub items_layout: Vec<MenuRow>,
+    /// The same for the menu of a folder's empty space.
+    pub background_layout: Vec<MenuRow>,
     pub open_in_new_tab: bool,
     /// Show "Open in new tab in background": a tab that opens without switching to it, whatever the
     /// "always switch to a new tab" setting says. Off by default: while it is shown, "Open in new tab" becomes a row of its own.
@@ -922,6 +960,8 @@ pub struct MenuPrefs {
 impl Default for MenuPrefs {
     fn default() -> Self {
         Self {
+            items_layout: Vec::new(),
+            background_layout: Vec::new(),
             open_in_new_tab: true,
             open_in_background_tab: false,
             open_in_new_window: true,
